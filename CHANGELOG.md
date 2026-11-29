@@ -1,5 +1,14 @@
 # Changelog
 
+## 3.4.0 — 2026-11-28
+
+- **Added:** Windows hosts verify text-input focus for the Android remote desktop client, allowing the mobile keyboard to open after a field is tapped, including fields in elevated applications. Upgrade the Android client to 3.3.0 as well.
+- **Added:** Encrypted relay-assisted synchronization of mesh discovery probes helps upgraded peers establish direct connections when their probe schedules have drifted apart.
+- **Fixed:** Network and NAT diagnostics isolate mapping and filtering probes, validate response sources, and handle split external routes without overwriting confirmed UDP reachability.
+- **Changed:** Bundles Calabi core 2.11.0. No coordinator or relay upgrade is required for these changes.
+
+Install over the existing desktop application to retain device identity, credentials and preferences. Windows x64 and macOS universal packages share this product version; the text-input host helper is Windows-only.
+
 ## 3.3.0 — 2026-11-26
 
 - **Added:** Network and NAT diagnostics in the Tools page (with a quick link from Mesh) showing NAT1–NAT4 classification, peer-to-peer hole-punching status, and local, mesh, and default-masked external IP addresses.
