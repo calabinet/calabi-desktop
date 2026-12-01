@@ -46,6 +46,7 @@ struct Batch {
     std::mutex rdpReadLock;
     std::atomic<DWORD> rdpReadThread{0};
     ULONGLONG total=fileSize;
+    bool delivery=false; // immutable once published to the progress UI thread
     std::atomic<bool> cancelSent{false}, progressShown{false};
     std::mutex attemptLock; // serializes retry setup and cancellation
     std::mutex progressLock; // never held across network/COM calls
@@ -265,6 +266,7 @@ public:
 static Files *files;
 static BatchPtr active;
 #include "shell-mesh-copy.h"
+#include "shell-delivery-progress.h"
 #include "windows_remote_menu.h"
 static HWND statusLabel,copyButton,cancelButton;
 static void update_status() {
@@ -295,6 +297,7 @@ static LRESULT CALLBACK window_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         SetTimer(w,1,150,nullptr);update_status();return 0;
     case WM_TIMER:if(bridgeMode){if(meshEnabled)poll_mesh_copy(w);poll_bridge_clipboard(w);if(remoteMenuEnabled)remote_menu_refresh();}update_status();return 0;
     case WM_APP+6:{std::unique_ptr<std::string> reply((std::string*)lp);mesh_apply_state(w,*reply);return 0;}
+    case WM_APP+7:{std::unique_ptr<std::string> reply((std::string*)lp);apply_delivery_progress(*reply);return 0;}
     case WM_APP+4:{
         std::unique_ptr<ResolvedPaste> resolved((ResolvedPaste*)lp);
         if(!resolved->batch && GetClipboardSequenceNumber()!=resolved->sequence)return 0;
@@ -326,6 +329,19 @@ static LRESULT CALLBACK window_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
     return DefWindowProcW(w,msg,wp,lp);
 }
 static int self_test() {
+    DeliveryProgressState delivery;
+    const std::string offer(64,'a');
+    assert(parse_delivery_progress("delivery "+offer+" receiving 0 4 746573742e747874",delivery)&&delivery.name==L"test.txt");
+    assert(!parse_delivery_progress("delivery "+offer+" completed 3 4 74657374",delivery));
+    assert(!parse_delivery_progress("delivery "+offer+" receiving 5 4 74657374",delivery));
+    assert(!parse_delivery_progress("delivery "+offer+" receiving 0 4 00",delivery));
+    apply_delivery_progress("delivery "+offer+" receiving 0 4 74657374");
+    assert(deliveryProgressBatch && deliveryProgressBatch->delivery && !deliveryProgressBatch->finished && deliveryProgressBatch->read==0);
+    apply_delivery_progress("delivery "+offer+" receiving 2 4 74657374");
+    assert(deliveryProgressBatch->read==2);
+    deliveryProgressBatch->cancel();
+    apply_delivery_progress("delivery "+offer+" completed 4 4 74657374");
+    assert(deliveryProgressBatch->finished && !deliveryProgressBatch->cancelled && deliveryProgressBatch->read==4);
     assert(SUCCEEDED(CoInitializeEx(nullptr,COINIT_MULTITHREADED)));
     auto b=std::make_shared<Batch>();b->delay=0;b->size=1000;
     auto data=new Files(b);FORMATETC format={(CLIPFORMAT)RegisterClipboardFormatW(CFSTR_FILECONTENTS),nullptr,DVASPECT_CONTENT,0,TYMED_ISTREAM};

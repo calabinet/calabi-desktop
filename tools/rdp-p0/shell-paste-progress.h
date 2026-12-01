@@ -65,7 +65,7 @@ static void progress_paint(HWND window,HDC dc){
     if(SUCCEEDED(result) && finished)result=b->result;
     bool cancelled=paste_cancelled(result) || (stopped && !finished && SUCCEEDED(result));
     bool failed=FAILED(result) && !cancelled;
-    const wchar_t *heading=cancelled?rdp_text_in(locale,Rdp_ReceiveCancelled):failed?rdp_text_in(locale,Rdp_PasteIncomplete):finished?rdp_text_in(locale,Rdp_PasteDone):rdp_text_in(locale,Rdp_ReceiveActive);
+    const wchar_t *heading=cancelled?rdp_text_in(locale,Rdp_ReceiveCancelled):failed?rdp_text_in(locale,b->delivery?Rdp_ReceiveIncomplete:Rdp_PasteIncomplete):finished?rdp_text_in(locale,b->delivery?Rdp_ReceiveDone:Rdp_PasteDone):rdp_text_in(locale,Rdp_ReceiveActive);
     std::wstring title=std::wstring(L"CALABI  /  ")+rdp_text_in(locale,Rdp_CopyTitle);
     progress_text(dc,title.c_str(),{24,17,450,39},RGB(160,174,196),uiFont);
     progress_text(dc,heading,{24,47,452,80},RGB(240,244,252),uiHeading);

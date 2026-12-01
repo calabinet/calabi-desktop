@@ -119,6 +119,9 @@ static void mesh_apply_state(HWND window,const std::string &reply) {
 static void poll_mesh_copy(HWND window) {
     if(meshPolling.exchange(true))return;
     std::thread([window]{auto reply=new std::string(bridge_rpc("mesh_state"));
-        if(!PostMessageW(window,WM_APP+6,0,(LPARAM)reply))delete reply;meshPolling=false;
+        if(!PostMessageW(window,WM_APP+6,0,(LPARAM)reply))delete reply;
+        auto delivery=new std::string(bridge_rpc("mesh_delivery"));
+        if(!PostMessageW(window,WM_APP+7,0,(LPARAM)delivery))delete delivery;
+        meshPolling=false;
     }).detach();
 }

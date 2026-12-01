@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.5.0 — 2026-11-30
+
+- **Added:** A persistent update notice across the main dashboard links directly to the update settings.
+- **Added:** Windows hosts receive files explicitly sent from Android 3.4.0 into Downloads/Calabi, with progress, cancellation and protection against replacing existing files.
+- **Fixed:** Windows Explorer file selection no longer triggers the Android keyboard; actual text entry and file renaming continue to work.
+- **Added:** Compatible Android clients can operate Windows minimize and close controls with targeted touch compatibility.
+- **Changed:** Bundles Calabi core 2.12.0. Windows file-receiving and input fixes require upgrading the Windows host as well as Android.
+
+Install over the existing application to retain identity, credentials and preferences. Windows x64 and macOS universal packages share this version; Windows host features remain Windows-only.
+
 ## 3.4.0 — 2026-11-29
 
 - **Added:** Windows hosts verify text-input focus for the Android remote desktop client, allowing the mobile keyboard to open after a field is tapped, including fields in elevated applications. Upgrade the Android client to 3.3.0 as well.
