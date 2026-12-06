@@ -19,6 +19,7 @@ static struct {
     ULONGLONG capsAt,lastSend;
     uint64_t area;
     uint32_t frameWidth,frameHeight,requestedScale,maxSide;
+    unsigned retries;
     struct probe_display last;
     FILE *log;
 } display;
@@ -34,7 +35,7 @@ static UINT display_caps(DispClientContext *channel,UINT32 monitors,UINT32 a,UIN
         display.ready=monitors>0 && a>0 && b>0;display.area=(uint64_t)a*b;
         if(display.area>PROBE_DISPLAY_MAX_PIXELS)display.area=PROBE_DISPLAY_MAX_PIXELS;
         if(display.area<40000)display.ready=FALSE;
-        display.capsAt=GetTickCount64();display.sent=FALSE;
+        display.capsAt=GetTickCount64();display.sent=FALSE;display.retries=0;
         display_log("caps",NULL,display.ready?0:1);
     }
     LeaveCriticalSection(&display.lock);return CHANNEL_RC_OK;
@@ -42,14 +43,14 @@ static UINT display_caps(DispClientContext *channel,UINT32 monitors,UINT32 a,UIN
 static void display_connected(void *context,const ChannelConnectedEventArgs *event) {
     (void)context;if(strcmp(event->name,DISP_DVC_CHANNEL_NAME))return;
     EnterCriticalSection(&display.lock);
-    display.channel=(DispClientContext*)event->pInterface;display.ready=FALSE;display.sent=FALSE;display.lastSend=0;
+    display.channel=(DispClientContext*)event->pInterface;display.ready=FALSE;display.sent=FALSE;display.lastSend=0;display.retries=0;
     if(display.channel)display.channel->DisplayControlCaps=display_caps;
     display_log("channel_connected",NULL,0);LeaveCriticalSection(&display.lock);
 }
 static void display_disconnected(void *context,const ChannelDisconnectedEventArgs *event) {
     (void)context;if(strcmp(event->name,DISP_DVC_CHANNEL_NAME))return;
     EnterCriticalSection(&display.lock);
-    if(display.channel==(DispClientContext*)event->pInterface){display.channel=NULL;display.ready=FALSE;display.sent=FALSE;}
+    if(display.channel==(DispClientContext*)event->pInterface){display.channel=NULL;display.ready=FALSE;display.sent=FALSE;display.retries=0;}
     display_log("channel_disconnected",NULL,0);LeaveCriticalSection(&display.lock);
 }
 static BOOL display_initialize(rdpSettings *settings) {
@@ -108,13 +109,25 @@ static void display_poll_at(ULONGLONG now) {
     // dimensions to settle before changing the DPI in the same layout update.
     if(next.desktop_scale!=display.requestedScale && age<600)goto done;
     probe_display_limit_pixels(&next,display.maxSide,display.maxSide,display.area);
-    if(display.sent && probe_display_equal(&next,&display.last))goto done;
+    BOOL retry=FALSE;
+    if(display.sent && probe_display_equal(&next,&display.last)){
+        BOOL mismatch=display.frameWidth>0 && display.frameHeight>0 &&
+            (display.frameWidth>next.width+2 || next.width>display.frameWidth+2 ||
+             display.frameHeight>next.height+2 || next.height>display.frameHeight+2);
+        if(!mismatch || display.retries>=5 || now<display.lastSend+1500)goto done;
+        retry=TRUE;
+    }else{
+        display.retries=0;
+    }
     DISPLAY_CONTROL_MONITOR_LAYOUT layout={0};layout.Flags=DISPLAY_CONTROL_MONITOR_PRIMARY;
     layout.Width=next.width;layout.Height=next.height;layout.PhysicalWidth=next.physical_width;layout.PhysicalHeight=next.physical_height;
     layout.DesktopScaleFactor=next.desktop_scale;layout.DeviceScaleFactor=next.device_scale;
     UINT rc=display.channel->SendMonitorLayout?display.channel->SendMonitorLayout(display.channel,1,&layout):1u;
-    display.lastSend=now;display_log("layout_sent",&next,rc);
-    if(rc==CHANNEL_RC_OK){display.last=next;display.sent=TRUE;display.requestedScale=next.desktop_scale;}
+    display.lastSend=now;display_log(retry?"layout_retry":"layout_sent",&next,rc);
+    if(rc==CHANNEL_RC_OK){
+        display.last=next;display.sent=TRUE;display.requestedScale=next.desktop_scale;
+        if(retry)display.retries++;
+    }
 done:
     LeaveCriticalSection(&display.lock);
 }

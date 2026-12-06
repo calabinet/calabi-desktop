@@ -1,5 +1,15 @@
 # Changelog
 
+## 3.6.0 — 2026-12-05
+
+- **Added** — Device public keys are registered and proved automatically on platform sign-in, with administrator recovery for a replaced key.
+- **Added** — The self-hosted client displays device suspension and reflects administrator decisions for services and subnet resources.
+- **Changed** — Available subnets list individual substitute addresses separately and honor the subnet acceptance switch.
+- **Fixed** — Windows remote desktop input improves mobile UAC interaction; file transfers preserve timestamps and desktop sessions adapt to window resizing.
+- **Changed** — Bundles Calabi core 2.13.0. Upgrade the self-hosted coordinator before using the new management capabilities.
+
+Install over the existing application to retain identity, credentials and preferences. Windows x64 and macOS universal packages share this version; Windows host features remain Windows-only.
+
 ## 3.5.0 — 2026-11-30
 
 - **Added:** A persistent update notice across the main dashboard links directly to the update settings.

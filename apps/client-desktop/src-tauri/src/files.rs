@@ -729,6 +729,14 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
                             let _ = remote.show();
                             let _ = remote.unminimize();
                             let _ = remote.set_focus();
+                            crate::remote_workspace::sync_viewport(&remote);
+                            let app_handle = window.app_handle().clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                                if let Some(win) = app_handle.get_webview_window(crate::remote_workspace::LABEL) {
+                                    crate::remote_workspace::sync_viewport(&win);
+                                }
+                            });
                         }
                         Err(error) => {
                             agent.record_error("rdp_workspace", &error);

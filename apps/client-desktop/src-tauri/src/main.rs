@@ -139,6 +139,8 @@ fn main() {
         log::info!("single_instance: second launch detected, focusing existing");
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.show();
+            let _ = w.unminimize();
+            login_window::fit_webview_window(&w, true);
             let _ = w.set_focus();
         }
     }));
@@ -254,6 +256,7 @@ fn main() {
                                     "window.location.replace({url:?})"
                                 ));
                                 let _ = w.show();
+                                login_window::fit_webview_window(&w, true);
                                 let _ = w.set_focus();
                             }
                             return;
@@ -279,6 +282,7 @@ fn main() {
                     loop {
                         let st = sup2.status().await;
                         tray::refresh(&handle2, &sup2, &st).await;
+                        login_window::refresh_if_monitor_changed(&handle2);
                         // Emit so the frontend (if mounted) can react too.
                         let _ = handle2.emit("daemon-status", st);
                         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -307,7 +311,7 @@ fn main() {
             }
             tauri::WindowEvent::Focused(true) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                 if window.label() == "main" {
-                    login_window::refresh_compact_window(window);
+                    login_window::refresh_window(window);
                 }
             }
             _ => {}

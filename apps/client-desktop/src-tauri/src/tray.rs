@@ -165,6 +165,7 @@ fn open(app: &AppHandle, route: &str) {
         }
         let _ = window.show();
         let _ = window.unminimize();
+        crate::login_window::fit_webview_window(&window, true);
         let _ = window.set_focus();
     }
 }
@@ -223,6 +224,7 @@ pub fn build(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(window) = app.get_webview_window("main") {
                         let _ = window.show();
                         let _ = window.unminimize();
+                        crate::login_window::fit_webview_window(&window, true);
                         let _ = window.set_focus();
                     }
                     return;

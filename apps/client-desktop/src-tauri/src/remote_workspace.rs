@@ -111,6 +111,13 @@ fn sync_rdp_viewport(window: &WebviewWindow) {
     );
 }
 
+pub fn sync_viewport(window: &WebviewWindow) {
+    #[cfg(any(windows, target_os = "macos"))]
+    sync_rdp_viewport(window);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = window;
+}
+
 pub fn url(mut url: reqwest::Url) -> reqwest::Url {
     url.set_fragment(Some("/ssh-session"));
     url
@@ -476,6 +483,8 @@ pub async fn remote_workspace(
             window
                 .set_fullscreen(enabled)
                 .map_err(|error| error.to_string())?;
+            #[cfg(any(windows, target_os = "macos"))]
+            sync_rdp_viewport(&window);
             Ok(Value::Null)
         }
         Request::Minimize => {

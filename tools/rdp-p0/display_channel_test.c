@@ -92,6 +92,19 @@ int main(int argc,char **argv){
     assert(channel.DisplayControlCaps(&channel,1,4096,4096)==CHANNEL_RC_OK);
     display_poll_at(display.lastSend+2000);
     assert(sends==6 && sent.Width==3840 && sent.Height==2160 && sent.DesktopScaleFactor==150);
+    // If Windows ignored the initial layout during logon/session setup and keeps
+    // painting a mismatched frame size, retry at bounded intervals until it matches.
+    display.frameWidth=1920;display.frameHeight=1080;
+    ULONGLONG retryAt=display.lastSend;
+    display_poll_at(retryAt+1499);assert(sends==6);
+    display_poll_at(retryAt+1500);assert(sends==7 && sent.Width==3840 && sent.Height==2160);
+    // Once the remote frame resizes to the requested size, retries stop immediately.
+    display.frameWidth=3840;display.frameHeight=2160;
+    display_poll_at(display.lastSend+2000);assert(sends==7);
+    // Persistent mismatch is bounded to 5 retries so a refusing server cannot be spammed.
+    display.frameWidth=1280;display.frameHeight=720;
+    for(unsigned i=0;i<8;i++) display_poll_at(display.lastSend+2000);
+    assert(sends==11);
     freerdp_context_free(rdp);freerdp_free(rdp);display_stop();
     assert(!display.initialized && !display.channel);
     if (argc == 2 && !strcmp(argv[1], "--require-audio")) assert_audio_channel();

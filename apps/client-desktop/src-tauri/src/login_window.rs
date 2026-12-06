@@ -5,6 +5,12 @@ use crate::daemon::Supervisor;
 const BASE_LOGIN_WIDTH: f64 = 380.0;
 const BASE_LOGIN_HEIGHT: f64 = 510.0;
 const MIN_LOGIN_SIZE: f64 = 360.0;
+const DEFAULT_WORKSPACE_WIDTH: f64 = 1100.0;
+const DEFAULT_WORKSPACE_HEIGHT: f64 = 720.0;
+const MIN_WORKSPACE_WIDTH: f64 = 880.0;
+const MIN_WORKSPACE_HEIGHT: f64 = 560.0;
+const ABS_MIN_WORKSPACE_SIZE: f64 = 360.0;
+const WORKSPACE_EDGE_PADDING: f64 = 8.0;
 const WORK_AREA_MARGIN: f64 = 48.0;
 const MAX_CONTENT_SCALE: f64 = 2.5;
 const SCALE_SNAP_TOLERANCE: f64 = 0.02;
@@ -13,11 +19,21 @@ const AXIS_MISMATCH_TOLERANCE: f64 = 0.15;
 #[derive(Default)]
 pub struct LoginWindow(Mutex<WindowState>);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkAreaKey {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale_bps: u32,
+}
+
 #[derive(Default)]
 struct WindowState {
     compact: Option<bool>,
     compact_size: Option<(u32, u32)>,
     workspace: Option<(PhysicalSize<u32>, PhysicalPosition<i32>, bool)>,
+    last_work_area: Option<WorkAreaKey>,
 }
 
 #[cfg(windows)]
@@ -133,6 +149,28 @@ fn clamp_position_to_work_area(
     )
 }
 
+fn center_in_work_area(
+    outer_size: PhysicalSize<u32>,
+    work_pos: PhysicalPosition<i32>,
+    work_size: PhysicalSize<u32>,
+) -> PhysicalPosition<i32> {
+    let x = work_pos.x + (work_size.width.saturating_sub(outer_size.width) / 2) as i32;
+    let y = work_pos.y + (work_size.height.saturating_sub(outer_size.height) / 2) as i32;
+    clamp_position_to_work_area(PhysicalPosition::new(x, y), outer_size, work_pos, work_size)
+}
+
+fn monitor_work_area_key(monitor: Option<&tauri::Monitor>) -> Option<WorkAreaKey> {
+    let m = monitor?;
+    let area = m.work_area();
+    Some(WorkAreaKey {
+        x: area.position.x,
+        y: area.position.y,
+        width: area.size.width,
+        height: area.size.height,
+        scale_bps: (m.scale_factor().max(0.5) * 100.0).round() as u32,
+    })
+}
+
 fn window_chrome_logical(
     inner: PhysicalSize<u32>,
     outer: Result<PhysicalSize<u32>, tauri::Error>,
@@ -147,32 +185,224 @@ fn window_chrome_logical(
     Some((dw + 16.0, dh + 16.0))
 }
 
-pub fn refresh_compact_window(window: &tauri::Window) {
+fn workspace_chrome_logical(
+    inner: PhysicalSize<u32>,
+    outer: Option<PhysicalSize<u32>>,
+    scale: f64,
+) -> (f64, f64) {
+    let (default_w, default_h) = if cfg!(windows) { (16.0, 40.0) } else { (4.0, 32.0) };
+    if !scale.is_finite() || scale <= 0.0 {
+        return (default_w, default_h);
+    }
+    let Some(outer) = outer else {
+        return (default_w, default_h);
+    };
+    let dw = outer.width.saturating_sub(inner.width) as f64 / scale;
+    let dh = outer.height.saturating_sub(inner.height) as f64 / scale;
+    (
+        dw.max(default_w).min(64.0),
+        dh.max(default_h).min(120.0),
+    )
+}
+
+fn workspace_work_area_bounds(
+    work_size: PhysicalSize<u32>,
+    scale: f64,
+    chrome: (f64, f64),
+) -> (f64, f64) {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let max_w = (work_size.width as f64 / scale - chrome.0 - WORKSPACE_EDGE_PADDING)
+        .floor()
+        .max(ABS_MIN_WORKSPACE_SIZE);
+    let max_h = (work_size.height as f64 / scale - chrome.1 - WORKSPACE_EDGE_PADDING)
+        .floor()
+        .max(ABS_MIN_WORKSPACE_SIZE);
+    (max_w, max_h)
+}
+
+fn workspace_min_size(max_inner: (f64, f64)) -> (f64, f64) {
+    (
+        MIN_WORKSPACE_WIDTH.min(max_inner.0).max(ABS_MIN_WORKSPACE_SIZE),
+        MIN_WORKSPACE_HEIGHT.min(max_inner.1).max(ABS_MIN_WORKSPACE_SIZE),
+    )
+}
+
+fn fit_workspace_size(desired_w: f64, desired_h: f64, max_inner: (f64, f64)) -> (f64, f64) {
+    let (min_w, min_h) = workspace_min_size(max_inner);
+    let w = desired_w.min(max_inner.0).max(min_w).round();
+    let h = desired_h.min(max_inner.1).max(min_h).round();
+    (w, h)
+}
+
+fn needs_workspace_fit(
+    pos: PhysicalPosition<i32>,
+    outer: PhysicalSize<u32>,
+    work_pos: PhysicalPosition<i32>,
+    work_size: PhysicalSize<u32>,
+    work_area_changed: bool,
+    force: bool,
+) -> bool {
+    if force || work_area_changed {
+        return true;
+    }
+    let exceeds_work = outer.width > work_size.width || outer.height > work_size.height;
+    let titlebar_above_top = pos.y < work_pos.y;
+    let completely_off_x = pos.x + outer.width as i32 <= work_pos.x
+        || pos.x >= work_pos.x + work_size.width as i32;
+    let bottom_clipped_on_compact = pos.y + outer.height as i32 > work_pos.y + work_size.height as i32
+        && outer.height + 24 >= work_size.height;
+    exceeds_work || titlebar_above_top || completely_off_x || bottom_clipped_on_compact
+}
+
+fn estimate_outer_size(
+    window: &tauri::Window,
+    inner_logical: (f64, f64),
+    chrome_logical: (f64, f64),
+    scale: f64,
+) -> PhysicalSize<u32> {
+    let fallback = PhysicalSize::new(
+        ((inner_logical.0 + chrome_logical.0) * scale).round().max(1.0) as u32,
+        ((inner_logical.1 + chrome_logical.1) * scale).round().max(1.0) as u32,
+    );
+    match window.outer_size() {
+        Ok(outer) if outer.width > 0 && outer.height > 0 => outer,
+        _ => fallback,
+    }
+}
+
+fn apply_workspace_fit(window: &tauri::Window, state: &mut WindowState, force: bool, center: bool) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let Some(m) = monitor else { return; };
+    let area = m.work_area();
+    let work_key = monitor_work_area_key(Some(&m));
+    let work_area_changed = work_key.is_some() && state.last_work_area != work_key;
+    state.last_work_area = work_key;
+
+    let scale = window
+        .scale_factor()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .unwrap_or_else(|| m.scale_factor().max(1.0));
+    let current_inner = window.inner_size().unwrap_or_else(|_| {
+        PhysicalSize::new(
+            (DEFAULT_WORKSPACE_WIDTH * scale).round() as u32,
+            (DEFAULT_WORKSPACE_HEIGHT * scale).round() as u32,
+        )
+    });
+    let current_outer = window.outer_size().ok();
+    let chrome = workspace_chrome_logical(current_inner, current_outer, scale);
+    let max_inner = workspace_work_area_bounds(area.size, scale, chrome);
+    let (min_w, min_h) = workspace_min_size(max_inner);
+    let _ = window.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h)));
+
+    if window.is_minimized().unwrap_or(false)
+        || window.is_maximized().unwrap_or(false)
+        || window.is_fullscreen().unwrap_or(false)
+    {
+        return;
+    }
+
+    let pos = window.outer_position().unwrap_or(area.position);
+    let outer = current_outer.unwrap_or_else(|| {
+        estimate_outer_size(
+            window,
+            (current_inner.width as f64 / scale, current_inner.height as f64 / scale),
+            chrome,
+            scale,
+        )
+    });
+    if !center && !needs_workspace_fit(pos, outer, area.position, area.size, work_area_changed, force) {
+        return;
+    }
+
+    let desired_w = current_inner.width as f64 / scale;
+    let desired_h = current_inner.height as f64 / scale;
+    let (target_w, target_h) = fit_workspace_size(desired_w, desired_h, max_inner);
+    if (desired_w - target_w).abs() >= 2.0 || (desired_h - target_h).abs() >= 2.0 {
+        let _ = window.set_size(tauri::LogicalSize::new(target_w, target_h));
+    }
+
+    let new_outer = estimate_outer_size(window, (target_w, target_h), chrome, scale);
+    let next_pos = if center {
+        center_in_work_area(new_outer, area.position, area.size)
+    } else {
+        clamp_position_to_work_area(pos, new_outer, area.position, area.size)
+    };
+    if center || next_pos != pos {
+        let _ = window.set_position(next_pos);
+    }
+}
+
+pub fn refresh_window(window: &tauri::Window) {
     let managed = window.app_handle().state::<LoginWindow>();
     let Ok(mut state) = managed.0.lock() else { return; };
-    if state.compact != Some(true) {
-        return;
-    }
-    let Ok(current_inner) = window.inner_size() else { return; };
-    let Ok(current_scale) = window.scale_factor() else { return; };
-    let monitor = window.current_monitor().ok().flatten();
-    let chrome = window_chrome_logical(current_inner, window.outer_size(), current_scale);
-    let max_logical = work_area_bounds(monitor.as_ref(), chrome);
-    let target = compact_login_size(os_text_scale_factor(), max_logical);
-    let size_changed = state.compact_size
-        .map(|(w, h)| w.abs_diff(target.0) >= 2 || h.abs_diff(target.1) >= 2)
-        .unwrap_or(true);
-    if !size_changed {
-        return;
-    }
-    if window.set_size(tauri::LogicalSize::new(target.0 as f64, target.1 as f64)).is_ok() {
-        state.compact_size = Some(target);
-        if let (Some(m), Ok(pos), Ok(outer)) = (monitor, window.outer_position(), window.outer_size()) {
-            let clamped = clamp_position_to_work_area(pos, outer, m.work_area().position, m.work_area().size);
-            if clamped != pos {
-                let _ = window.set_position(clamped);
+    match state.compact {
+        Some(true) => {
+            let Ok(current_inner) = window.inner_size() else { return; };
+            let Ok(current_scale) = window.scale_factor() else { return; };
+            let monitor = window.current_monitor().ok().flatten();
+            state.last_work_area = monitor_work_area_key(monitor.as_ref());
+            let chrome = window_chrome_logical(current_inner, window.outer_size(), current_scale);
+            let max_logical = work_area_bounds(monitor.as_ref(), chrome);
+            let target = compact_login_size(os_text_scale_factor(), max_logical);
+            let size_changed = state.compact_size
+                .map(|(w, h)| w.abs_diff(target.0) >= 2 || h.abs_diff(target.1) >= 2)
+                .unwrap_or(true);
+            if size_changed && window.set_size(tauri::LogicalSize::new(target.0 as f64, target.1 as f64)).is_ok() {
+                state.compact_size = Some(target);
+            }
+            if let (Some(m), Ok(pos), Ok(outer)) = (monitor, window.outer_position(), window.outer_size()) {
+                let clamped = clamp_position_to_work_area(pos, outer, m.work_area().position, m.work_area().size);
+                if clamped != pos {
+                    let _ = window.set_position(clamped);
+                }
             }
         }
+        Some(false) => {
+            apply_workspace_fit(window, &mut state, false, false);
+        }
+        None => {}
+    }
+}
+
+pub fn fit_webview_window(window: &WebviewWindow, force: bool) {
+    let managed = window.app_handle().state::<LoginWindow>();
+    let Ok(mut state) = managed.0.lock() else { return; };
+    if state.compact == Some(true) {
+        drop(state);
+        refresh_window(&window.as_ref().window());
+        return;
+    }
+    apply_workspace_fit(&window.as_ref().window(), &mut state, force, false);
+}
+
+pub fn refresh_if_monitor_changed(app: &AppHandle) {
+    let Some(window) = app.get_webview_window("main") else { return; };
+    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+    let key = monitor_work_area_key(monitor.as_ref());
+    let changed = {
+        let managed = app.state::<LoginWindow>();
+        let Ok(state) = managed.0.lock() else { return; };
+        key.is_some() && state.last_work_area != key
+    };
+    if changed {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(main) = handle.get_webview_window("main") {
+                fit_webview_window(&main, true);
+            }
+        });
     }
 }
 
@@ -211,6 +441,7 @@ pub fn desktop_set_login_window(
             window.set_min_size(Some(tauri::LogicalSize::new(MIN_LOGIN_SIZE, MIN_LOGIN_SIZE))).map_err(|e| e.to_string())?;
         }
         let monitor = window.current_monitor().ok().flatten();
+        state.last_work_area = monitor_work_area_key(monitor.as_ref());
         let chrome = window.inner_size().ok()
             .zip(window.scale_factor().ok())
             .and_then(|(inner, scale)| window_chrome_logical(inner, window.outer_size(), scale));
@@ -233,7 +464,12 @@ pub fn desktop_set_login_window(
         if changed {
             window.set_resizable(false).map_err(|e| e.to_string())?;
             window.set_maximizable(false).map_err(|e| e.to_string())?;
-            window.center().map_err(|e| e.to_string())?;
+            if let (Some(m), Ok(outer)) = (monitor, window.outer_size()) {
+                let centered = center_in_work_area(outer, m.work_area().position, m.work_area().size);
+                window.set_position(centered).map_err(|e| e.to_string())?;
+            } else {
+                window.center().map_err(|e| e.to_string())?;
+            }
         } else if size_changed {
             if let (Some(m), Ok(pos), Ok(outer)) = (monitor, window.outer_position(), window.outer_size()) {
                 let clamped = clamp_position_to_work_area(pos, outer, m.work_area().position, m.work_area().size);
@@ -246,15 +482,74 @@ pub fn desktop_set_login_window(
         state.compact_size = None;
         window.set_resizable(true).map_err(|e| e.to_string())?;
         window.set_maximizable(true).map_err(|e| e.to_string())?;
-        window.set_min_size(Some(tauri::LogicalSize::new(880.0, 560.0))).map_err(|e| e.to_string())?;
         if let Some((size, position, maximized)) = state.workspace {
-            window.set_size(size).map_err(|e| e.to_string())?;
-            window.set_position(position).map_err(|e| e.to_string())?;
+            let monitor = window
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| window.primary_monitor().ok().flatten());
+            let scale = window
+                .scale_factor()
+                .ok()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(1.0);
+            let chrome = workspace_chrome_logical(
+                window.inner_size().unwrap_or(size),
+                window.outer_size().ok(),
+                scale,
+            );
+            if let Some(m) = monitor {
+                let area = m.work_area();
+                let max_inner = workspace_work_area_bounds(area.size, scale, chrome);
+                let (min_w, min_h) = workspace_min_size(max_inner);
+                window.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h))).map_err(|e| e.to_string())?;
+                let (w, h) = fit_workspace_size(size.width as f64 / scale, size.height as f64 / scale, max_inner);
+                window.set_size(tauri::LogicalSize::new(w, h)).map_err(|e| e.to_string())?;
+                let outer = estimate_outer_size(&window.as_ref().window(), (w, h), chrome, scale);
+                let clamped = clamp_position_to_work_area(position, outer, area.position, area.size);
+                window.set_position(clamped).map_err(|e| e.to_string())?;
+                state.last_work_area = monitor_work_area_key(Some(&m));
+            } else {
+                window.set_min_size(Some(tauri::LogicalSize::new(MIN_WORKSPACE_WIDTH, MIN_WORKSPACE_HEIGHT))).map_err(|e| e.to_string())?;
+                window.set_size(size).map_err(|e| e.to_string())?;
+                window.set_position(position).map_err(|e| e.to_string())?;
+            }
             if maximized { window.maximize().map_err(|e| e.to_string())?; }
         } else {
-            window.set_size(tauri::LogicalSize::new(1100.0, 720.0)).map_err(|e| e.to_string())?;
-            window.center().map_err(|e| e.to_string())?;
+            let monitor = window
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| window.primary_monitor().ok().flatten());
+            let scale = window
+                .scale_factor()
+                .ok()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(1.0);
+            let chrome = workspace_chrome_logical(
+                window.inner_size().unwrap_or_else(|_| PhysicalSize::new(420, 600)),
+                window.outer_size().ok(),
+                scale,
+            );
+            if let Some(m) = monitor {
+                let area = m.work_area();
+                let max_inner = workspace_work_area_bounds(area.size, scale, chrome);
+                let (min_w, min_h) = workspace_min_size(max_inner);
+                window.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h))).map_err(|e| e.to_string())?;
+                let (w, h) = fit_workspace_size(DEFAULT_WORKSPACE_WIDTH, DEFAULT_WORKSPACE_HEIGHT, max_inner);
+                window.set_size(tauri::LogicalSize::new(w, h)).map_err(|e| e.to_string())?;
+                let outer = estimate_outer_size(&window.as_ref().window(), (w, h), chrome, scale);
+                let centered = center_in_work_area(outer, area.position, area.size);
+                window.set_position(centered).map_err(|e| e.to_string())?;
+                state.last_work_area = monitor_work_area_key(Some(&m));
+            } else {
+                window.set_min_size(Some(tauri::LogicalSize::new(MIN_WORKSPACE_WIDTH, MIN_WORKSPACE_HEIGHT))).map_err(|e| e.to_string())?;
+                window.set_size(tauri::LogicalSize::new(DEFAULT_WORKSPACE_WIDTH, DEFAULT_WORKSPACE_HEIGHT)).map_err(|e| e.to_string())?;
+                window.center().map_err(|e| e.to_string())?;
+            }
         }
+    } else {
+        apply_workspace_fit(&window.as_ref().window(), &mut state, false, false);
     }
     state.compact = Some(compact);
     Ok(())
@@ -329,5 +624,89 @@ mod tests {
     fn os_text_scale_factor_stays_within_expected_bounds() {
         let scale = os_text_scale_factor();
         assert!((1.0..=MAX_CONTENT_SCALE).contains(&scale), "unexpected scale: {scale}");
+    }
+
+    #[test]
+    fn workspace_fits_1280x720_rdp_work_area_without_clipping_titlebar_or_taskbar() {
+        // 1280x720 phone RDP with 40px taskbar -> work area 1280x680, Windows frame 16x40.
+        let chrome = workspace_chrome_logical(
+            PhysicalSize::new(420, 600),
+            Some(PhysicalSize::new(436, 639)),
+            1.0,
+        );
+        let max_inner = workspace_work_area_bounds(PhysicalSize::new(1280, 680), 1.0, chrome);
+        assert_eq!(max_inner, (1256.0, 632.0));
+        let (w, h) = fit_workspace_size(DEFAULT_WORKSPACE_WIDTH, DEFAULT_WORKSPACE_HEIGHT, max_inner);
+        assert_eq!((w, h), (1100.0, 632.0));
+        let outer = PhysicalSize::new((w + chrome.0) as u32, (h + chrome.1) as u32);
+        assert!(outer.width <= 1280 && outer.height <= 680);
+        let pos = center_in_work_area(outer, PhysicalPosition::new(0, 0), PhysicalSize::new(1280, 680));
+        assert!(pos.y >= 0, "titlebar clipped above top: {pos:?}");
+        assert!(pos.y + outer.height as i32 <= 680, "bottom clipped behind taskbar: {pos:?}");
+    }
+
+    #[test]
+    fn workspace_keeps_default_1100x720_on_full_hd_desktop() {
+        let chrome = workspace_chrome_logical(
+            PhysicalSize::new(1100, 720),
+            Some(PhysicalSize::new(1116, 760)),
+            1.0,
+        );
+        let max_inner = workspace_work_area_bounds(PhysicalSize::new(1920, 1040), 1.0, chrome);
+        assert_eq!(workspace_min_size(max_inner), (880.0, 560.0));
+        assert_eq!(
+            fit_workspace_size(DEFAULT_WORKSPACE_WIDTH, DEFAULT_WORKSPACE_HEIGHT, max_inner),
+            (1100.0, 720.0),
+        );
+    }
+
+    #[test]
+    fn workspace_shrinks_min_size_and_window_for_economy_and_portrait_rdp() {
+        // 960x540 Economy RDP -> work area 960x500
+        let max_econ = workspace_work_area_bounds(PhysicalSize::new(960, 500), 1.0, (16.0, 40.0));
+        assert_eq!(workspace_min_size(max_econ), (880.0, 452.0));
+        assert_eq!(
+            fit_workspace_size(DEFAULT_WORKSPACE_WIDTH, DEFAULT_WORKSPACE_HEIGHT, max_econ),
+            (936.0, 452.0),
+        );
+
+        // 720x1280 Portrait RDP -> work area 720x1240
+        let max_portrait = workspace_work_area_bounds(PhysicalSize::new(720, 1240), 1.0, (16.0, 40.0));
+        assert_eq!(workspace_min_size(max_portrait), (696.0, 560.0));
+        assert_eq!(
+            fit_workspace_size(DEFAULT_WORKSPACE_WIDTH, DEFAULT_WORKSPACE_HEIGHT, max_portrait),
+            (696.0, 720.0),
+        );
+    }
+
+    #[test]
+    fn needs_workspace_fit_respects_normal_desktop_position_but_catches_clipping() {
+        // Normal window on 1920x1040 work area: leave user placement untouched.
+        assert!(!needs_workspace_fit(
+            PhysicalPosition::new(200, 120),
+            PhysicalSize::new(1116, 760),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1040),
+            false,
+            false,
+        ));
+        // Titlebar above work area top (y < 0): must clamp.
+        assert!(needs_workspace_fit(
+            PhysicalPosition::new(82, -19),
+            PhysicalSize::new(1116, 759),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1280, 680),
+            false,
+            false,
+        ));
+        // Monitor work area shrank (e.g. RDP connected): must refit.
+        assert!(needs_workspace_fit(
+            PhysicalPosition::new(200, 120),
+            PhysicalSize::new(1116, 760),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1280, 680),
+            true,
+            false,
+        ));
     }
 }

@@ -257,7 +257,26 @@ unsafe extern "system" fn window_proc(
                 (*renderer).metrics = None;
                 return 0;
             }
-            if (*renderer).update() {
+            let mut parent_bounds = RECT::default();
+            let mut child_bounds = RECT::default();
+            let mut resized = false;
+            if GetClientRect(parent, &mut parent_bounds) != 0
+                && GetClientRect(hwnd, &mut child_bounds) != 0
+                && parent_bounds.right > 0
+                && parent_bounds.bottom > 0
+                && (child_bounds.right != parent_bounds.right || child_bounds.bottom != parent_bounds.bottom)
+            {
+                resized = SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    parent_bounds.right,
+                    parent_bounds.bottom,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOREDRAW,
+                ) != 0;
+            }
+            if (*renderer).update() || resized {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
