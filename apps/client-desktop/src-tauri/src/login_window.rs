@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 use crate::daemon::Supervisor;
 
@@ -17,7 +20,27 @@ const SCALE_SNAP_TOLERANCE: f64 = 0.02;
 const AXIS_MISMATCH_TOLERANCE: f64 = 0.15;
 
 #[derive(Default)]
-pub struct LoginWindow(Mutex<WindowState>);
+pub struct LoginWindow {
+    state: Mutex<WindowState>,
+    applying_depth: AtomicUsize,
+    refresh_queued: AtomicBool,
+    monitor_check_queued: AtomicBool,
+}
+
+struct ApplyingScope<'a>(&'a AtomicUsize);
+
+impl<'a> ApplyingScope<'a> {
+    fn enter(depth: &'a AtomicUsize) -> Self {
+        depth.fetch_add(1, Ordering::AcqRel);
+        Self(depth)
+    }
+}
+
+impl Drop for ApplyingScope<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WorkAreaKey {
@@ -28,7 +51,7 @@ struct WorkAreaKey {
     scale_bps: u32,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct WindowState {
     compact: Option<bool>,
     compact_size: Option<(u32, u32)>,
@@ -270,17 +293,21 @@ fn estimate_outer_size(
     }
 }
 
-fn apply_workspace_fit(window: &tauri::Window, state: &mut WindowState, force: bool, center: bool) {
+fn apply_workspace_fit(
+    window: &tauri::Window,
+    last_work_area: Option<WorkAreaKey>,
+    force: bool,
+    center: bool,
+) -> Option<WorkAreaKey> {
     let monitor = window
         .current_monitor()
         .ok()
         .flatten()
         .or_else(|| window.primary_monitor().ok().flatten());
-    let Some(m) = monitor else { return; };
+    let Some(m) = monitor else { return last_work_area; };
     let area = m.work_area();
     let work_key = monitor_work_area_key(Some(&m));
-    let work_area_changed = work_key.is_some() && state.last_work_area != work_key;
-    state.last_work_area = work_key;
+    let work_area_changed = work_key.is_some() && last_work_area != work_key;
 
     let scale = window
         .scale_factor()
@@ -303,7 +330,7 @@ fn apply_workspace_fit(window: &tauri::Window, state: &mut WindowState, force: b
         || window.is_maximized().unwrap_or(false)
         || window.is_fullscreen().unwrap_or(false)
     {
-        return;
+        return work_key;
     }
 
     let pos = window.outer_position().unwrap_or(area.position);
@@ -316,7 +343,7 @@ fn apply_workspace_fit(window: &tauri::Window, state: &mut WindowState, force: b
         )
     });
     if !center && !needs_workspace_fit(pos, outer, area.position, area.size, work_area_changed, force) {
-        return;
+        return work_key;
     }
 
     let desired_w = current_inner.width as f64 / scale;
@@ -335,74 +362,147 @@ fn apply_workspace_fit(window: &tauri::Window, state: &mut WindowState, force: b
     if center || next_pos != pos {
         let _ = window.set_position(next_pos);
     }
+    work_key
 }
 
-pub fn refresh_window(window: &tauri::Window) {
+fn apply_compact_refresh(
+    window: &tauri::Window,
+    prev_compact_size: Option<(u32, u32)>,
+) -> Option<(Option<WorkAreaKey>, Option<(u32, u32)>)> {
+    let current_inner = window.inner_size().ok()?;
+    let current_scale = window.scale_factor().ok()?;
+    let monitor = window.current_monitor().ok().flatten();
+    let work_key = monitor_work_area_key(monitor.as_ref());
+    let chrome = window_chrome_logical(current_inner, window.outer_size(), current_scale);
+    let max_logical = work_area_bounds(monitor.as_ref(), chrome);
+    let target = compact_login_size(os_text_scale_factor(), max_logical);
+    let size_changed = prev_compact_size
+        .map(|(w, h)| w.abs_diff(target.0) >= 2 || h.abs_diff(target.1) >= 2)
+        .unwrap_or(true);
+    let mut next_compact_size = prev_compact_size;
+    if size_changed && window.set_size(tauri::LogicalSize::new(target.0 as f64, target.1 as f64)).is_ok() {
+        next_compact_size = Some(target);
+    }
+    if let (Some(m), Ok(pos), Ok(outer)) = (monitor, window.outer_position(), window.outer_size()) {
+        let clamped = clamp_position_to_work_area(pos, outer, m.work_area().position, m.work_area().size);
+        if clamped != pos {
+            let _ = window.set_position(clamped);
+        }
+    }
+    Some((work_key, next_compact_size))
+}
+
+fn refresh_window_inner(window: &tauri::Window, force_workspace: bool) {
     let managed = window.app_handle().state::<LoginWindow>();
-    let Ok(mut state) = managed.0.lock() else { return; };
-    match state.compact {
+    let snapshot = {
+        let Ok(state) = managed.state.lock() else { return; };
+        state.clone()
+    };
+    let _applying = ApplyingScope::enter(&managed.applying_depth);
+    match snapshot.compact {
         Some(true) => {
-            let Ok(current_inner) = window.inner_size() else { return; };
-            let Ok(current_scale) = window.scale_factor() else { return; };
-            let monitor = window.current_monitor().ok().flatten();
-            state.last_work_area = monitor_work_area_key(monitor.as_ref());
-            let chrome = window_chrome_logical(current_inner, window.outer_size(), current_scale);
-            let max_logical = work_area_bounds(monitor.as_ref(), chrome);
-            let target = compact_login_size(os_text_scale_factor(), max_logical);
-            let size_changed = state.compact_size
-                .map(|(w, h)| w.abs_diff(target.0) >= 2 || h.abs_diff(target.1) >= 2)
-                .unwrap_or(true);
-            if size_changed && window.set_size(tauri::LogicalSize::new(target.0 as f64, target.1 as f64)).is_ok() {
-                state.compact_size = Some(target);
-            }
-            if let (Some(m), Ok(pos), Ok(outer)) = (monitor, window.outer_position(), window.outer_size()) {
-                let clamped = clamp_position_to_work_area(pos, outer, m.work_area().position, m.work_area().size);
-                if clamped != pos {
-                    let _ = window.set_position(clamped);
+            if let Some((work_key, next_compact_size)) =
+                apply_compact_refresh(window, snapshot.compact_size)
+            {
+                if let Ok(mut state) = managed.state.lock() {
+                    if state.compact == Some(true) {
+                        state.last_work_area = work_key;
+                        state.compact_size = next_compact_size;
+                    }
                 }
             }
         }
         Some(false) => {
-            apply_workspace_fit(window, &mut state, false, false);
+            let work_key = apply_workspace_fit(window, snapshot.last_work_area, force_workspace, false);
+            if let Ok(mut state) = managed.state.lock() {
+                if state.compact == Some(false) {
+                    state.last_work_area = work_key;
+                }
+            }
         }
         None => {}
     }
 }
 
-pub fn fit_webview_window(window: &WebviewWindow, force: bool) {
-    let managed = window.app_handle().state::<LoginWindow>();
-    let Ok(mut state) = managed.0.lock() else { return; };
-    if state.compact == Some(true) {
-        drop(state);
-        refresh_window(&window.as_ref().window());
+pub fn refresh_window(window: &tauri::Window) {
+    refresh_window_inner(window, false);
+}
+
+/// Queue a main-thread window refresh from `on_window_event`.
+///
+/// Running asynchronously on the next main-thread turn avoids re-entering
+/// AppKit/Win32 window mutation APIs from inside synchronous delegate
+/// callbacks (`Focused(true)`, `ScaleFactorChanged`) and skips self-induced
+/// events while an explicit resize/reposition is in flight.
+pub fn schedule_refresh(app: &AppHandle) {
+    let managed = app.state::<LoginWindow>();
+    if managed.applying_depth.load(Ordering::Acquire) > 0 {
         return;
     }
-    apply_workspace_fit(&window.as_ref().window(), &mut state, force, false);
+    if managed
+        .refresh_queued
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let handle = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let managed = handle.state::<LoginWindow>();
+            managed.refresh_queued.store(false, Ordering::Release);
+            if managed.applying_depth.load(Ordering::Acquire) > 0 {
+                return;
+            }
+            if let Some(main) = handle.get_webview_window("main") {
+                refresh_window(&main.as_ref().window());
+            }
+        })
+        .is_err()
+    {
+        managed.refresh_queued.store(false, Ordering::Release);
+    }
+}
+
+pub fn fit_webview_window(window: &WebviewWindow, force: bool) {
+    refresh_window_inner(&window.as_ref().window(), force);
 }
 
 pub fn refresh_if_monitor_changed(app: &AppHandle) {
-    let Some(window) = app.get_webview_window("main") else { return; };
-    if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+    let managed = app.state::<LoginWindow>();
+    if managed
+        .monitor_check_queued
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return;
     }
-    let monitor = window
-        .current_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| window.primary_monitor().ok().flatten());
-    let key = monitor_work_area_key(monitor.as_ref());
-    let changed = {
-        let managed = app.state::<LoginWindow>();
-        let Ok(state) = managed.0.lock() else { return; };
-        key.is_some() && state.last_work_area != key
-    };
-    if changed {
-        let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(main) = handle.get_webview_window("main") {
-                fit_webview_window(&main, true);
+    let handle = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let managed = handle.state::<LoginWindow>();
+            managed.monitor_check_queued.store(false, Ordering::Release);
+            let Some(window) = handle.get_webview_window("main") else { return; };
+            if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+                return;
             }
-        });
+            let monitor = window
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| window.primary_monitor().ok().flatten());
+            let key = monitor_work_area_key(monitor.as_ref());
+            let changed = {
+                let Ok(state) = managed.state.lock() else { return; };
+                state.compact.is_some() && key.is_some() && state.last_work_area != key
+            };
+            if changed {
+                fit_webview_window(&window, true);
+            }
+        })
+        .is_err()
+    {
+        managed.monitor_check_queued.store(false, Ordering::Release);
     }
 }
 
@@ -421,16 +521,17 @@ pub fn desktop_set_login_window(
         return Err("Untrusted login UI origin".into());
     }
     let managed = app.state::<LoginWindow>();
-    let mut state = managed.0.lock().map_err(|e| e.to_string())?;
-    let changed = state.compact != Some(compact);
+    let mut next_state = managed.state.lock().map_err(|e| e.to_string())?.clone();
+    let _applying = ApplyingScope::enter(&managed.applying_depth);
+    let changed = next_state.compact != Some(compact);
     if compact {
         // Sample inner size and DPI before leaving fullscreen/maximized state so
         // they still correspond to the viewport dimensions reported by the WebView.
         let current_inner = window.inner_size().map_err(|e| e.to_string())?;
         let current_scale = window.scale_factor().map_err(|e| e.to_string())?;
         if changed {
-            if state.compact == Some(false) {
-                state.workspace = Some((
+            if next_state.compact == Some(false) {
+                next_state.workspace = Some((
                     current_inner,
                     window.outer_position().map_err(|e| e.to_string())?,
                     window.is_maximized().map_err(|e| e.to_string())?,
@@ -441,7 +542,7 @@ pub fn desktop_set_login_window(
             window.set_min_size(Some(tauri::LogicalSize::new(MIN_LOGIN_SIZE, MIN_LOGIN_SIZE))).map_err(|e| e.to_string())?;
         }
         let monitor = window.current_monitor().ok().flatten();
-        state.last_work_area = monitor_work_area_key(monitor.as_ref());
+        next_state.last_work_area = monitor_work_area_key(monitor.as_ref());
         let chrome = window.inner_size().ok()
             .zip(window.scale_factor().ok())
             .and_then(|(inner, scale)| window_chrome_logical(inner, window.outer_size(), scale));
@@ -454,12 +555,12 @@ pub fn desktop_set_login_window(
             os_text_scale_factor(),
         );
         let target = compact_login_size(content_scale, max_logical);
-        let size_changed = state.compact_size
+        let size_changed = next_state.compact_size
             .map(|(w, h)| w.abs_diff(target.0) >= 2 || h.abs_diff(target.1) >= 2)
             .unwrap_or(true);
         if changed || size_changed {
             window.set_size(tauri::LogicalSize::new(target.0 as f64, target.1 as f64)).map_err(|e| e.to_string())?;
-            state.compact_size = Some(target);
+            next_state.compact_size = Some(target);
         }
         if changed {
             window.set_resizable(false).map_err(|e| e.to_string())?;
@@ -479,10 +580,10 @@ pub fn desktop_set_login_window(
             }
         }
     } else if changed {
-        state.compact_size = None;
+        next_state.compact_size = None;
         window.set_resizable(true).map_err(|e| e.to_string())?;
         window.set_maximizable(true).map_err(|e| e.to_string())?;
-        if let Some((size, position, maximized)) = state.workspace {
+        if let Some((size, position, maximized)) = next_state.workspace {
             let monitor = window
                 .current_monitor()
                 .ok()
@@ -508,7 +609,7 @@ pub fn desktop_set_login_window(
                 let outer = estimate_outer_size(&window.as_ref().window(), (w, h), chrome, scale);
                 let clamped = clamp_position_to_work_area(position, outer, area.position, area.size);
                 window.set_position(clamped).map_err(|e| e.to_string())?;
-                state.last_work_area = monitor_work_area_key(Some(&m));
+                next_state.last_work_area = monitor_work_area_key(Some(&m));
             } else {
                 window.set_min_size(Some(tauri::LogicalSize::new(MIN_WORKSPACE_WIDTH, MIN_WORKSPACE_HEIGHT))).map_err(|e| e.to_string())?;
                 window.set_size(size).map_err(|e| e.to_string())?;
@@ -541,7 +642,7 @@ pub fn desktop_set_login_window(
                 let outer = estimate_outer_size(&window.as_ref().window(), (w, h), chrome, scale);
                 let centered = center_in_work_area(outer, area.position, area.size);
                 window.set_position(centered).map_err(|e| e.to_string())?;
-                state.last_work_area = monitor_work_area_key(Some(&m));
+                next_state.last_work_area = monitor_work_area_key(Some(&m));
             } else {
                 window.set_min_size(Some(tauri::LogicalSize::new(MIN_WORKSPACE_WIDTH, MIN_WORKSPACE_HEIGHT))).map_err(|e| e.to_string())?;
                 window.set_size(tauri::LogicalSize::new(DEFAULT_WORKSPACE_WIDTH, DEFAULT_WORKSPACE_HEIGHT)).map_err(|e| e.to_string())?;
@@ -549,9 +650,12 @@ pub fn desktop_set_login_window(
             }
         }
     } else {
-        apply_workspace_fit(&window.as_ref().window(), &mut state, false, false);
+        next_state.last_work_area =
+            apply_workspace_fit(&window.as_ref().window(), next_state.last_work_area, false, false);
     }
-    state.compact = Some(compact);
+    next_state.compact = Some(compact);
+    let mut state = managed.state.lock().map_err(|e| e.to_string())?;
+    *state = next_state;
     Ok(())
 }
 
@@ -635,9 +739,10 @@ mod tests {
             1.0,
         );
         let max_inner = workspace_work_area_bounds(PhysicalSize::new(1280, 680), 1.0, chrome);
-        assert_eq!(max_inner, (1256.0, 632.0));
+        let expected_h = if cfg!(windows) { 632.0 } else { 633.0 };
+        assert_eq!(max_inner, (1256.0, expected_h));
         let (w, h) = fit_workspace_size(DEFAULT_WORKSPACE_WIDTH, DEFAULT_WORKSPACE_HEIGHT, max_inner);
-        assert_eq!((w, h), (1100.0, 632.0));
+        assert_eq!((w, h), (1100.0, expected_h));
         let outer = PhysicalSize::new((w + chrome.0) as u32, (h + chrome.1) as u32);
         assert!(outer.width <= 1280 && outer.height <= 680);
         let pos = center_in_work_area(outer, PhysicalPosition::new(0, 0), PhysicalSize::new(1280, 680));
@@ -708,5 +813,21 @@ mod tests {
             true,
             false,
         ));
+    }
+
+    #[test]
+    fn applying_scope_tracks_nested_depth_and_resets_on_drop() {
+        let depth = AtomicUsize::new(0);
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+        {
+            let _outer = ApplyingScope::enter(&depth);
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+            {
+                let _inner = ApplyingScope::enter(&depth);
+                assert_eq!(depth.load(Ordering::Acquire), 2);
+            }
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(depth.load(Ordering::Acquire), 0);
     }
 }

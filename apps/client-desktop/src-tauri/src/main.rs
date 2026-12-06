@@ -137,12 +137,15 @@ fn main() {
     log::info!("builder: +single_instance");
     let app = app.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
         log::info!("single_instance: second launch detected, focusing existing");
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.unminimize();
-            login_window::fit_webview_window(&w, true);
-            let _ = w.set_focus();
-        }
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = handle.get_webview_window("main") {
+                let _ = w.show();
+                let _ = w.unminimize();
+                login_window::fit_webview_window(&w, true);
+                let _ = w.set_focus();
+            }
+        });
     }));
     #[cfg(windows)]
     let app = app.plugin(diagnostics::init());
@@ -251,14 +254,17 @@ fn main() {
                         if sup_for_start.status().await.running {
                             let url = sup_for_start.url();
                             info!("daemon up — navigating window to {url}");
-                            if let Some(w) = handle.get_webview_window("main") {
-                                let _ = w.eval(&format!(
-                                    "window.location.replace({url:?})"
-                                ));
-                                let _ = w.show();
-                                login_window::fit_webview_window(&w, true);
-                                let _ = w.set_focus();
-                            }
+                            let handle_for_show = handle.clone();
+                            let _ = handle.run_on_main_thread(move || {
+                                if let Some(w) = handle_for_show.get_webview_window("main") {
+                                    let _ = w.eval(&format!(
+                                        "window.location.replace({url:?})"
+                                    ));
+                                    let _ = w.show();
+                                    login_window::fit_webview_window(&w, true);
+                                    let _ = w.set_focus();
+                                }
+                            });
                             return;
                         }
                         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -311,7 +317,7 @@ fn main() {
             }
             tauri::WindowEvent::Focused(true) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
                 if window.label() == "main" {
-                    login_window::refresh_window(window);
+                    login_window::schedule_refresh(window.app_handle());
                 }
             }
             _ => {}
