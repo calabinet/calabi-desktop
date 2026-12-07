@@ -44,6 +44,8 @@ static unsigned char *workspace_latest;
 static size_t workspace_latest_size;
 static unsigned char *workspace_cursor;
 static size_t workspace_cursor_size;
+static unsigned char *workspace_stats;
+static size_t workspace_stats_size;
 static BOOL workspace_cursor_enabled;
 static DWORD workspace_active_interval = 65;
 static unsigned char workspace_packet[8];
@@ -67,6 +69,10 @@ static void workspace_set_display(unsigned width,unsigned height,unsigned scale)
        probe_display_equal(&next,&workspace_display))return;
     workspace_display=next;
     workspace_display_changed=GetTickCount64();
+}
+
+void probe_workspace_display(unsigned width,unsigned height,unsigned scale) {
+    workspace_set_display(width,height,scale);
 }
 #else
 static const char *workspace_active_path;
@@ -141,11 +147,17 @@ static DWORD WINAPI workspace_send_frames(void *unused) {
         }
         unsigned char *frame=workspace_latest;size_t size=workspace_latest_size;
         unsigned char *cursor=workspace_cursor;size_t cursor_size=workspace_cursor_size;
+        unsigned char *stats=workspace_stats;size_t stats_size=workspace_stats_size;
         workspace_latest=NULL;
         workspace_cursor=NULL;
+        workspace_stats=NULL;
         LeaveCriticalSection(&workspace_lock);
         int ok=!cursor || workspace_write(cursor,cursor_size);
         free(cursor);
+        if(stats){
+            if(ok)ok=workspace_write(stats,stats_size);
+            free(stats);
+        }
         if(frame){
             if(ok)ok=workspace_write(frame,size);
             free(frame);
@@ -177,6 +189,8 @@ static void workspace_finish(void) {
     workspace_fd=WORKSPACE_INVALID;
     free(workspace_latest);
     free(workspace_cursor);
+    free(workspace_stats);
+    workspace_latest=workspace_cursor=workspace_stats=NULL;
     DeleteCriticalSection(&workspace_lock);
 #ifdef _WIN32
     WSACleanup();
@@ -240,6 +254,35 @@ static void workspace_u32(unsigned char *p,unsigned value) {
     p[2]=(unsigned char)(value>>16);p[3]=(unsigned char)(value>>24);
 }
 
+static void workspace_u64(unsigned char *p,uint64_t value) {
+    workspace_u32(p,(unsigned)(value & 0xFFFFFFFFu));
+    workspace_u32(p+4,(unsigned)(value >> 32));
+}
+
+static void workspace_publish_stats(uint64_t received_bytes,uint64_t connected_ms,
+                                    uint32_t graphics_mode,uint32_t codecs_seen,
+                                    uint32_t desktop_width,uint32_t desktop_height) {
+    if(workspace_fd==WORKSPACE_INVALID || workspace_stopped())return;
+    // Frame dimensions (0, 1) mark a 32-byte connection statistics packet.
+    unsigned char *packet=calloc(1,44);
+    if(!packet)return;
+    workspace_u32(packet,0);
+    workspace_u32(packet+4,1);
+    workspace_u32(packet+8,32);
+    workspace_u64(packet+12,received_bytes);
+    workspace_u64(packet+20,connected_ms);
+    workspace_u32(packet+28,graphics_mode);
+    workspace_u32(packet+32,codecs_seen);
+    workspace_u32(packet+36,desktop_width);
+    workspace_u32(packet+40,desktop_height);
+    EnterCriticalSection(&workspace_lock);
+    if(!workspace_latest && !workspace_cursor && !workspace_stats)SetEvent(workspace_event);
+    free(workspace_stats);
+    workspace_stats=packet;
+    workspace_stats_size=44;
+    LeaveCriticalSection(&workspace_lock);
+}
+
 static BOOL workspace_publish_cursor(rdpContext *context, const rdpPointer *pointer, BOOL hidden) {
     if(workspace_stopped())return TRUE;
     if(pointer && (!pointer->width || !pointer->height || pointer->width>128 || pointer->height>128 ||
@@ -260,7 +303,7 @@ static BOOL workspace_publish_cursor(rdpContext *context, const rdpPointer *poin
     }
     workspace_u32(packet+8,(unsigned)(8+pixels));
     EnterCriticalSection(&workspace_lock);
-    if(!workspace_latest && !workspace_cursor)SetEvent(workspace_event);
+    if(!workspace_latest && !workspace_cursor && !workspace_stats)SetEvent(workspace_event);
     free(workspace_cursor);
     workspace_cursor=packet;
     workspace_cursor_size=20+pixels;
@@ -293,7 +336,7 @@ static void workspace_publish(const uint8_t *pixels,unsigned width,unsigned heig
     workspace_u32(frame,width);workspace_u32(frame+4,height);workspace_u32(frame+8,(unsigned)size);
     for(unsigned y=0;y<height;y++)memcpy(frame+12+y*row,pixels+(size_t)y*stride,row);
     EnterCriticalSection(&workspace_lock);
-    if(!workspace_latest && !workspace_cursor)SetEvent(workspace_event);
+    if(!workspace_latest && !workspace_cursor && !workspace_stats)SetEvent(workspace_event);
     free(workspace_latest);
     workspace_latest=frame;workspace_latest_size=12+size;
     LeaveCriticalSection(&workspace_lock);

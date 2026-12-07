@@ -5,7 +5,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tokio::{
@@ -31,15 +31,43 @@ struct Frame {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct HelperStats {
+    received_bytes: u64,
+    connected_ms: u64,
+    graphics_mode: u32,
+    codecs_seen: u32,
+    desktop_width: u32,
+    desktop_height: u32,
+    has_stats: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RdpStats {
+    pub width: u32,
+    pub height: u32,
+    pub frames: u64,
+    pub received_bytes: u64,
+    pub connected_ms: u64,
+    pub sample_ms: u64,
+    pub graphics_mode: u32,
+    pub codecs_seen: u32,
+    pub has_helper_stats: bool,
+}
+
 pub struct Bridge {
     directory: tempfile::TempDir,
     selection: watch::Sender<Selection>,
     connected: Arc<AtomicBool>,
+    started_at: Instant,
+    connected_at: Arc<Mutex<Option<Instant>>>,
     input: mpsc::Sender<[u8; 8]>,
     input_queued: Arc<AtomicU64>,
     viewport: watch::Sender<Option<[u8; 8]>>,
     frame: Arc<Mutex<Arc<Vec<u8>>>>,
+    frames_received: Arc<AtomicU64>,
     cursor: Arc<Mutex<Frame>>,
+    stats: Arc<Mutex<HelperStats>>,
     #[cfg(windows)]
     updates: watch::Sender<()>,
 }
@@ -74,12 +102,19 @@ impl Bridge {
         let (selection, mut selected) = watch::channel(Selection::Inactive);
         let connected = Arc::new(AtomicBool::new(false));
         let authenticated = connected.clone();
+        let started_at = Instant::now();
+        let connected_at = Arc::new(Mutex::new(None));
+        let authenticated_at = connected_at.clone();
         let (input, mut input_rx) = mpsc::channel::<[u8; 8]>(128);
         let (viewport, mut size) = watch::channel::<Option<[u8; 8]>>(None);
         let frame = Arc::new(Mutex::new(Arc::new(Vec::new())));
         let latest = frame.clone();
+        let frames_received = Arc::new(AtomicU64::new(0));
+        let frame_counter = frames_received.clone();
         let cursor = Arc::new(Mutex::new(Frame::default()));
         let latest_cursor = cursor.clone();
+        let stats = Arc::new(Mutex::new(HelperStats::default()));
+        let latest_stats = stats.clone();
         #[cfg(windows)]
         let (updates, _) = watch::channel(());
         #[cfg(windows)]
@@ -108,6 +143,7 @@ impl Bridge {
                     Ok(Ok(_))
                 ) && received.as_slice() == token.as_bytes()
                 {
+                    *authenticated_at.lock().unwrap() = Some(Instant::now());
                     authenticated.store(true, Ordering::Release);
                     break stream;
                 }
@@ -140,6 +176,22 @@ impl Bridge {
                         }
                         continue;
                     }
+                    if width == 0 && height == 1 {
+                        if len != 32 {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        let mut payload = [0u8; 32];
+                        reader.read_exact(&mut payload).await?;
+                        let mut stats = latest_stats.lock().unwrap();
+                        stats.received_bytes = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                        stats.connected_ms = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                        stats.graphics_mode = u32::from_le_bytes(payload[16..20].try_into().unwrap());
+                        stats.codecs_seen = u32::from_le_bytes(payload[20..24].try_into().unwrap());
+                        stats.desktop_width = u32::from_le_bytes(payload[24..28].try_into().unwrap());
+                        stats.desktop_height = u32::from_le_bytes(payload[28..32].try_into().unwrap());
+                        stats.has_stats = true;
+                        continue;
+                    }
                     if !(1..=MAX_SIDE).contains(&width)
                         || !(1..=MAX_SIDE).contains(&height)
                         || len != width * height * 4
@@ -152,6 +204,7 @@ impl Bridge {
                     revision = revision.wrapping_add(1).max(1);
                     bytes[..4].copy_from_slice(&revision.to_le_bytes());
                     *latest.lock().unwrap() = Arc::new(bytes);
+                    frame_counter.fetch_add(1, Ordering::Relaxed);
                     #[cfg(windows)]
                     notify_update.send_replace(());
                 }
@@ -224,11 +277,15 @@ impl Bridge {
             directory,
             selection,
             connected,
+            started_at,
+            connected_at,
             input,
             input_queued,
             viewport,
             frame,
+            frames_received,
             cursor,
+            stats,
             #[cfg(windows)]
             updates,
         }))
@@ -283,6 +340,38 @@ impl Bridge {
 
     pub fn latest_frame(&self) -> Arc<Vec<u8>> {
         self.frame.lock().unwrap().clone()
+    }
+
+    pub fn stats(&self) -> RdpStats {
+        let frame = self.latest_frame();
+        let (frame_w, frame_h) = if frame.len() >= 12 {
+            (
+                u32::from_le_bytes(frame[4..8].try_into().unwrap()),
+                u32::from_le_bytes(frame[8..12].try_into().unwrap()),
+            )
+        } else {
+            (0, 0)
+        };
+        let helper = *self.stats.lock().unwrap();
+        let connected_ms = if helper.has_stats {
+            helper.connected_ms
+        } else {
+            self.connected_at
+                .lock()
+                .unwrap()
+                .map_or(0, |at| at.elapsed().as_millis() as u64)
+        };
+        RdpStats {
+            width: if frame_w > 0 { frame_w } else { helper.desktop_width },
+            height: if frame_h > 0 { frame_h } else { helper.desktop_height },
+            frames: self.frames_received.load(Ordering::Relaxed),
+            received_bytes: helper.received_bytes,
+            connected_ms,
+            sample_ms: self.started_at.elapsed().as_millis() as u64,
+            graphics_mode: helper.graphics_mode,
+            codecs_seen: helper.codecs_seen,
+            has_helper_stats: helper.has_stats,
+        }
     }
 
     pub fn cursor(&self, revision: u32) -> Option<Vec<u8>> {
@@ -483,6 +572,32 @@ mod tests {
             assert_eq!(cursor, shape);
             assert!(bridge.cursor(1).is_none());
             assert!(bridge.frame(1).is_empty());
+
+            let mut stats_packet = Vec::with_capacity(44);
+            for field in [0u32, 1, 32] {
+                stats_packet.extend_from_slice(&field.to_le_bytes());
+            }
+            stats_packet.extend_from_slice(&1_234_567u64.to_le_bytes());
+            stats_packet.extend_from_slice(&42_000u64.to_le_bytes());
+            stats_packet.extend_from_slice(&3u32.to_le_bytes());
+            stats_packet.extend_from_slice(&(1u32 << 15).to_le_bytes());
+            stats_packet.extend_from_slice(&1920u32.to_le_bytes());
+            stats_packet.extend_from_slice(&1080u32.to_le_bytes());
+            peer.write_all(&stats_packet).await.unwrap();
+            let stats = loop {
+                let stats = bridge.stats();
+                if stats.has_helper_stats {
+                    break stats;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            assert_eq!(stats.width, 1);
+            assert_eq!(stats.height, 1);
+            assert_eq!(stats.frames, 1);
+            assert_eq!(stats.received_bytes, 1_234_567);
+            assert_eq!(stats.connected_ms, 42_000);
+            assert_eq!(stats.graphics_mode, 3);
+            assert_eq!(stats.codecs_seen, 1u32 << 15);
 
             bridge.resize(1024, 576, 100, false);
             bridge.resize(1440, 900, 200, true);

@@ -178,10 +178,39 @@ failed:
 
 static BOOL receivedPaint, meshTCPFailed;
 static ULONGLONG firstFrameAt;
+#if defined(_WIN32) || defined(__APPLE__)
+static uint64_t rdp_received_bytes;
+static pTransportRead original_read_bytes;
+
+static SSIZE_T counted_read_bytes(rdpTransport *transport, BYTE *buffer, size_t size) {
+    SSIZE_T n = original_read_bytes(transport, buffer, size);
+    if (n > 0) __atomic_fetch_add(&rdp_received_bytes, (uint64_t)n, __ATOMIC_RELAXED);
+    return n;
+}
+#endif
 #ifdef CALABI_REMOTE_WORKSPACE
 #include "workspace_bridge.h"
 static BOOL workspace_output_paused;
 static ULONGLONG workspace_pause_at;
+
+static uint32_t workspace_graphics_mode(uint32_t *codecs_out) {
+    uint32_t codecs = 0;
+#ifdef CALABI_RDP_GFX
+    codecs = (uint32_t)gfx.codecs_seen;
+    if (codecs_out) *codecs_out = codecs;
+    if (gfx.channel) {
+        if (codecs & ((1u << RDPGFX_CODECID_AVC444) | (1u << RDPGFX_CODECID_AVC444v2)))
+            return 3;
+        if (codecs & (1u << RDPGFX_CODECID_AVC420))
+            return 2;
+        return 1;
+    }
+    if (gfx_attempt.fell_back) return 4;
+#else
+    if (codecs_out) *codecs_out = codecs;
+#endif
+    return 0;
+}
 
 static void log_workspace_graphics(const char *event, BOOL failed) {
 #ifdef __APPLE__
@@ -472,6 +501,10 @@ static BOOL transport_failure(int result) {
 static int connect_once(const char *host, uint16_t port, const char *domain, const char *user, const char *password, int play_audio,
                         unsigned attempt, ARC_SC_PRIVATE_PACKET *cookie, BOOL *retryable) {
     *retryable = receivedPaint = meshTCPFailed = FALSE;
+#if defined(_WIN32) || defined(__APPLE__)
+    __atomic_store_n(&rdp_received_bytes, 0, __ATOMIC_RELAXED);
+    original_read_bytes = NULL;
+#endif
 #ifdef CALABI_REMOTE_WORKSPACE
     workspace_output_paused = FALSE;
     workspace_pause_at = 0;
@@ -495,6 +528,10 @@ static int connect_once(const char *host, uint16_t port, const char *domain, con
     if (!defaults) goto cleanup;
     rdpTransportIo callbacks = *defaults;
     callbacks.TCPConnect = connect_mesh_socket;
+    if (defaults->ReadBytes) {
+        original_read_bytes = defaults->ReadBytes;
+        callbacks.ReadBytes = counted_read_bytes;
+    }
     if (!freerdp_set_io_callbacks(rdp->context, &callbacks)) goto cleanup;
     if (!freerdp_settings_set_uint32(s, FreeRDP_OsMajorType, OSMAJORTYPE_WINDOWS) ||
         !freerdp_settings_set_uint32(s, FreeRDP_OsMinorType, OSMINORTYPE_WINDOWS_NT) ||
@@ -502,11 +539,15 @@ static int connect_once(const char *host, uint16_t port, const char *domain, con
         !freerdp_settings_set_uint32(s, FreeRDP_MultitransportFlags, 0)) goto cleanup;
 #endif
 #ifdef __APPLE__
-    if (getenv("CALABI_RDP_LOCAL")) {
+    {
         const rdpTransportIo *defaults = freerdp_get_io_callbacks(rdp->context);
         if (!defaults) goto cleanup;
         rdpTransportIo callbacks = *defaults;
-        callbacks.TCPConnect = connect_mesh_socket;
+        if (getenv("CALABI_RDP_LOCAL")) callbacks.TCPConnect = connect_mesh_socket;
+        if (defaults->ReadBytes) {
+            original_read_bytes = defaults->ReadBytes;
+            callbacks.ReadBytes = counted_read_bytes;
+        }
         if (!freerdp_set_io_callbacks(rdp->context,&callbacks)) goto cleanup;
     }
 #endif
@@ -576,6 +617,9 @@ static int connect_once(const char *host, uint16_t port, const char *domain, con
     }
     ULONGLONG activated = GetTickCount64();
     ULONGLONG nextWorkspaceRefresh = activated;
+#ifdef CALABI_REMOTE_WORKSPACE
+    ULONGLONG nextWorkspaceStats = 0;
+#endif
     BOOL ioFailed = FALSE;
 #ifdef _WIN32
     ULONGLONG nextRefresh = activated;
@@ -662,6 +706,20 @@ static int connect_once(const char *host, uint16_t port, const char *domain, con
 #ifdef CALABI_REMOTE_WORKSPACE
         diag_stage(DIAG_GRAPHICS);
         sync_workspace_graphics(rdp->context, GetTickCount64(), &nextWorkspaceRefresh);
+        if (probe_workspace_enabled()) {
+            ULONGLONG stats_now = GetTickCount64();
+            if (stats_now >= nextWorkspaceStats) {
+                nextWorkspaceStats = stats_now + 500;
+                uint32_t codecs = 0;
+                uint32_t mode = workspace_graphics_mode(&codecs);
+                uint32_t dw = rdp->context->gdi && rdp->context->gdi->width > 0 ? (uint32_t)rdp->context->gdi->width : 0;
+                uint32_t dh = rdp->context->gdi && rdp->context->gdi->height > 0 ? (uint32_t)rdp->context->gdi->height : 0;
+                workspace_publish_stats(
+                    __atomic_load_n(&rdp_received_bytes, __ATOMIC_RELAXED),
+                    stats_now >= activated ? stats_now - activated : 0,
+                    mode, codecs, dw, dh);
+            }
+        }
 #endif
 #ifdef _WIN32
         diag_stage(DIAG_PRESENT);

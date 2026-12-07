@@ -105,6 +105,17 @@ int main(int argc,char **argv){
     display.frameWidth=1280;display.frameHeight=720;
     for(unsigned i=0;i<8;i++) display_poll_at(display.lastSend+2000);
     assert(sends==11);
+    // When the initial handshake already matches the received desktop frame and DPI,
+    // skip the redundant initial SendMonitorLayout to avoid a desktop re-layout stutter.
+    display.sent=FALSE;display.retries=0;
+    assert(probe_display_make_pixels(2560,1440,125,&desired));
+    display.requestedScale=125;display.frameWidth=2560;display.frameHeight=1440;
+    display_poll_at(display.lastSend+2000);
+    assert(sends==11 && display.sent);
+    // A subsequent resize still dispatches immediately.
+    assert(probe_display_make_pixels(1920,1080,125,&desired));
+    display_poll_at(display.lastSend+2000);
+    assert(sends==12 && sent.Width==1920 && sent.Height==1080 && sent.DesktopScaleFactor==125);
     freerdp_context_free(rdp);freerdp_free(rdp);display_stop();
     assert(!display.initialized && !display.channel);
     if (argc == 2 && !strcmp(argv[1], "--require-audio")) assert_audio_channel();

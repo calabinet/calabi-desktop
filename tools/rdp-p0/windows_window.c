@@ -561,15 +561,42 @@ static void login_failed(unsigned code) {
     enable_login(TRUE);set_login_hint(loginWindow,hint);
     SetWindowPos(loginWindow,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);SetForegroundWindow(loginWindow);SetFocus(GetDlgItem(loginWindow,IDC_PASSWORD));
 }
+static unsigned monitor_dpi_scale(HMONITOR mon, HWND dlg) {
+    UINT dpiX = 0, dpiY = 0;
+    HMODULE shcore = LoadLibraryW(L"shcore.dll");
+    if (shcore) {
+        typedef HRESULT (WINAPI *pGetDpiForMonitor)(HMONITOR, int, UINT *, UINT *);
+        pGetDpiForMonitor fn = (pGetDpiForMonitor)(void *)GetProcAddress(shcore, "GetDpiForMonitor");
+        if (fn && SUCCEEDED(fn(mon, 0 /* MDT_EFFECTIVE_DPI */, &dpiX, &dpiY)) && dpiX >= 96 && dpiX <= 480) {
+            FreeLibrary(shcore);
+            return (dpiX * 100u + 48u) / 96u;
+        }
+        FreeLibrary(shcore);
+    }
+    UINT winDpi = GetDpiForWindow(dlg);
+    if (winDpi >= 96 && winDpi <= 480) return (winDpi * 100u + 48u) / 96u;
+    return 100;
+}
 static void report_login_display(HWND dlg) {
     DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+    HMONITOR mon = MonitorFromWindow(dlg, MONITOR_DEFAULTTONULL);
     MONITORINFO monitor = {sizeof(monitor)};
-    BOOL found = GetMonitorInfoW(MonitorFromWindow(dlg, MONITOR_DEFAULTTONULL), &monitor);
+    BOOL found = mon && GetMonitorInfoW(mon, &monitor);
+    unsigned scale = found ? monitor_dpi_scale(mon, dlg) : 100;
     if (previous) SetThreadDpiAwarenessContext(previous);
     if (found) {
         RECT bounds = monitor.rcMonitor;
-        fprintf(stdout, "remote-display %ld %ld\n", bounds.left + (bounds.right - bounds.left) / 2,
-                bounds.top + (bounds.bottom - bounds.top) / 2);
+        long width = bounds.right - bounds.left;
+        long height = bounds.bottom - bounds.top;
+#ifdef CALABI_REMOTE_WORKSPACE
+        if (width > 0 && height > 0) {
+            probe_workspace_display((unsigned)width, (unsigned)height, scale);
+        }
+#else
+        (void)scale;
+#endif
+        fprintf(stdout, "remote-display %ld %ld\n", bounds.left + width / 2,
+                bounds.top + height / 2);
     } else {
         puts("remote-display none");
     }

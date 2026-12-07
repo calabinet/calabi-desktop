@@ -109,11 +109,19 @@ static void display_poll_at(ULONGLONG now) {
     // dimensions to settle before changing the DPI in the same layout update.
     if(next.desktop_scale!=display.requestedScale && age<600)goto done;
     probe_display_limit_pixels(&next,display.maxSide,display.maxSide,display.area);
+    BOOL mismatch=display.frameWidth>0 && display.frameHeight>0 &&
+        (display.frameWidth>next.width+2 || next.width>display.frameWidth+2 ||
+         display.frameHeight>next.height+2 || next.height>display.frameHeight+2);
+    if(!display.sent && display.frameWidth>0 && display.frameHeight>0 &&
+       !mismatch && next.desktop_scale==display.requestedScale){
+        display.last=next;
+        display.sent=TRUE;
+        display.retries=0;
+        display_log("layout_matched",&next,0);
+        goto done;
+    }
     BOOL retry=FALSE;
     if(display.sent && probe_display_equal(&next,&display.last)){
-        BOOL mismatch=display.frameWidth>0 && display.frameHeight>0 &&
-            (display.frameWidth>next.width+2 || next.width>display.frameWidth+2 ||
-             display.frameHeight>next.height+2 || next.height>display.frameHeight+2);
         if(!mismatch || display.retries>=5 || now<display.lastSend+1500)goto done;
         retry=TRUE;
     }else{

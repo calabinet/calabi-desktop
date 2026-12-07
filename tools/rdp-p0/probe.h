@@ -24,7 +24,7 @@ int probe_connect(const char *host, uint16_t port, const char *domain, const cha
 int probe_workspace_enabled(void);
 int probe_workspace_active(void);
 unsigned probe_workspace_selection(void);
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(_WIN32)
 void probe_workspace_display(unsigned width,unsigned height,unsigned scale);
 #endif
 #endif

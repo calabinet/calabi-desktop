@@ -426,6 +426,9 @@ pub enum Request {
         submitted: u32,
         max_gap_ms: u32,
     },
+    RdpStats {
+        id: String,
+    },
 }
 
 fn workspace_origin(window: &WebviewWindow) -> Result<reqwest::Url, String> {
@@ -529,6 +532,28 @@ pub async fn remote_workspace(
                 log::info!("rdp_render mode=canvas size={width}x{height} elapsed_ms={elapsed_ms} received={received} submitted={submitted} max_gap_ms={max_gap_ms}");
             }
             Ok(Value::Null)
+        }
+        Request::RdpStats { id } => {
+            let state = workspace.state.lock().unwrap();
+            let bridge = state
+                .sessions
+                .iter()
+                .find(|entry| entry.id == id)
+                .and_then(|entry| entry.rdp.as_ref())
+                .ok_or("Unknown remote desktop")?;
+            let stats = bridge.stats();
+            Ok(json!({
+                "width": stats.width,
+                "height": stats.height,
+                "frames": stats.frames,
+                "received_bytes": stats.received_bytes,
+                "connected_ms": stats.connected_ms,
+                "sample_ms": stats.sample_ms,
+                "graphics_mode": stats.graphics_mode,
+                "codecs_seen": stats.codecs_seen,
+                "has_helper_stats": stats.has_helper_stats,
+                "native_rdp": state.native_rdp(),
+            }))
         }
     }
 }
