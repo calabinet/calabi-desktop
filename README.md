@@ -49,7 +49,7 @@ Install the Windows x64 installer (`.exe`) or macOS universal package (`.pkg`) f
 <!-- &nbsp; prevents GitHub from wrapping short column values across lines. -->
 | Repository | What&nbsp;it&nbsp;provides |
 |---|---|
-| **[calabi](https://github.com/calabinet/calabi)** | Core CLI/daemon (`calabi`), edge node (`calabi-edge`), coordinator (`calabi-coord`), and local web console |
+| **[calabi](https://github.com/calabinet/calabi)** | Core CLI/daemon (`calabi`), edge node (`calabi-edge`), coordinator (`calabi-coord`), self-hosted administration (`calabi-manager`), and local web console |
 | **[calabi-desktop](https://github.com/calabinet/calabi-desktop)** | Native Windows and macOS desktop app (this repository) |
 | **[calabi-android](https://github.com/calabinet/calabi-android)** | Native Android app (mesh, file transfers, mobile RDP) |
 | **[calabi-openwrt](https://github.com/calabinet/calabi-openwrt)** | OpenWrt packages and LuCI web interface (mesh, subnet routing, local services) |
@@ -93,7 +93,7 @@ For maintainer release staging, provenance signing/verification, and prepared so
 
 ## Contributing
 
-Issues and patches for the desktop shell, installers, and native remote workspaces are welcome here; core daemon, edge, and coordinator changes belong in [calabinet/calabi](https://github.com/calabinet/calabi).
+Issues and patches for the desktop shell, installers, and native remote workspaces are welcome here; core daemon, edge, coordinator, and `calabi-manager` changes belong in [calabinet/calabi](https://github.com/calabinet/calabi).
 
 Every commit requires a **DCO** sign-off ([DCO](DCO)):
 
@@ -110,7 +110,7 @@ Calabi Desktop is built on top of many open-source projects, including:
 - **[Tauri](https://v2.tauri.app/)** — cross-platform desktop application shell, system tray, and native windows
 - **[FreeRDP](https://www.freerdp.com/)** & **[OpenSSL](https://www.openssl.org/)** — native Windows RDP client support and TLS cryptography
 - **[Tokio](https://tokio.rs/)**, **[portable-pty](https://github.com/wezterm/wezterm/tree/main/pty)**, and **[openssh-sftp-client](https://github.com/openssh-rust/openssh-sftp-client)** — async runtime, native SSH terminal, and SFTP file management
-- **[Calabi Core](https://github.com/calabinet/calabi#acknowledgments)** — shared data plane built on WireGuard, Wintun, yamux, gRPC, React, Ant Design, and xterm.js
+- **[Calabi](https://github.com/calabinet/calabi#acknowledgments)** — shared data plane built on WireGuard, Wintun, yamux, gRPC, React, Ant Design, and xterm.js
 
 ## License
 

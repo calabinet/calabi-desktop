@@ -49,7 +49,7 @@ Calabi Desktop 为 Calabi 守护进程和本地 Web 控制台提供原生桌面�
 <!-- &#8288; 防止 GitHub 渲染表格时把短列折成一字一行。 -->
 | 仓&#8288;库 | 提&#8288;供&#8288;内&#8288;容 |
 |---|---|
-| **[calabi](https://github.com/calabinet/calabi)** | 核心 CLI/守护进程（`calabi`）、边缘节点（`calabi-edge`）、协调器（`calabi-coord`）与本地 Web 控制台 |
+| **[calabi](https://github.com/calabinet/calabi)** | 核心 CLI/守护进程（`calabi`）、边缘节点（`calabi-edge`）、协调器（`calabi-coord`）、自建管理台（`calabi-manager`）与本地 Web 控制台 |
 | **[calabi-desktop](https://github.com/calabinet/calabi-desktop)** | Windows 与 macOS 原生桌面客户端（本仓） |
 | **[calabi-android](https://github.com/calabinet/calabi-android)** | Android 原生客户端（组网、文件传送、移动端 RDP 远程桌面） |
 | **[calabi-openwrt](https://github.com/calabinet/calabi-openwrt)** | OpenWrt 软件包与 LuCI 管理界面（组网、子网路由、本地服务接入） |
@@ -93,7 +93,7 @@ bash scripts/package-macos-pkg.sh --daemon bin/calabi
 
 ## 参与贡献
 
-欢迎向本仓提交桌面壳、安装包和原生远程工作区相关的 issue 与补丁；核心守护进程、边缘节点和协调器改动请提交至 [calabinet/calabi](https://github.com/calabinet/calabi)。
+欢迎向本仓提交桌面壳、安装包和原生远程工作区相关的 issue 与补丁；核心守护进程、边缘节点、协调器和 `calabi-manager` 改动请提交至 [calabinet/calabi](https://github.com/calabinet/calabi)。
 
 每次提交均需携带 **DCO** 签名（见 [DCO](DCO)）：
 
@@ -110,7 +110,7 @@ Calabi Desktop 的实现离不开众多优秀开源项目的支持，在此向�
 - **[Tauri](https://v2.tauri.app/)** —— 跨平台桌面应用外壳、系统托盘与原生窗口
 - **[FreeRDP](https://www.freerdp.com/)** 与 **[OpenSSL](https://www.openssl.org/)** —— 原生 Windows RDP 远程桌面支持与 TLS 加密层
 - **[Tokio](https://tokio.rs/)**、**[portable-pty](https://github.com/wezterm/wezterm/tree/main/pty)** 与 **[openssh-sftp-client](https://github.com/openssh-rust/openssh-sftp-client)** —— 异步运行时、原生 SSH 终端与 SFTP 文件管理
-- **[Calabi 核心](https://github.com/calabinet/calabi/blob/main/README.zh-CN.md#致谢)** —— 基于 WireGuard、Wintun、yamux、gRPC、React、Ant Design 与 xterm.js 构建的共享数据面
+- **[Calabi](https://github.com/calabinet/calabi/blob/main/README.zh-CN.md#致谢)** —— 基于 WireGuard、Wintun、yamux、gRPC、React、Ant Design 与 xterm.js 构建的共享数据面
 
 ## 许可证
 
