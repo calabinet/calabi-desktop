@@ -20,11 +20,11 @@ use windows_sys::{
         UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetParent,
-            GetWindowLongPtrW, IsIconic, IsWindowVisible, KillTimer, RegisterClassW, SetTimer,
-            SetWindowLongPtrW, SetWindowPos, GWLP_USERDATA, HTTRANSPARENT, HWND_BOTTOM,
+            GetWindowLongPtrW, IsIconic, IsWindowVisible, KillTimer, PostMessageW, RegisterClassW,
+            SetTimer, SetWindowLongPtrW, SetWindowPos, GWLP_USERDATA, HTTRANSPARENT, HWND_BOTTOM,
             SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOZORDER, SWP_SHOWWINDOW,
-            WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW,
-            WS_CHILD,
+            WM_APP, WM_ERASEBKGND, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_TIMER,
+            WNDCLASSW, WS_CHILD,
         },
     },
 };
@@ -33,13 +33,23 @@ use crate::rdp_workspace::{frame_revision, Bridge};
 
 const CLASS: windows_sys::core::PCWSTR = w!("CalabiRdpBackdrop");
 const TIMER: usize = 1;
+const WM_APP_FRAME: u32 = WM_APP + 1;
 
 struct Renderer {
     active: Box<dyn Fn() -> Option<Arc<Bridge>> + Send>,
     bridge: Option<Arc<Bridge>>,
+    watcher: Option<tauri::async_runtime::JoinHandle<()>>,
     frame: Arc<Vec<u8>>,
     shown: u32,
     metrics: Option<Metrics>,
+}
+
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        if let Some(watcher) = self.watcher.take() {
+            watcher.abort();
+        }
+    }
 }
 
 struct Metrics {
@@ -51,7 +61,7 @@ struct Metrics {
 }
 
 impl Renderer {
-    fn update(&mut self) -> bool {
+    fn update(&mut self, hwnd: HWND) -> bool {
         let active = (self.active)();
         let switched = match (&self.bridge, &active) {
             (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
@@ -59,10 +69,24 @@ impl Renderer {
             _ => true,
         };
         if switched {
+            if let Some(watcher) = self.watcher.take() {
+                watcher.abort();
+            }
             self.bridge = active;
             self.frame = Arc::default();
             self.shown = 0;
             self.metrics = None;
+            if let Some(bridge) = &self.bridge {
+                let mut updates = bridge.subscribe_updates();
+                let target = hwnd as usize;
+                self.watcher = Some(tauri::async_runtime::spawn(async move {
+                    while updates.changed().await.is_ok() {
+                        unsafe {
+                            let _ = PostMessageW(target as HWND, WM_APP_FRAME, 0, 0);
+                        }
+                    }
+                }));
+            }
         }
         if let Some(bridge) = &self.bridge {
             let frame = bridge.latest_frame();
@@ -251,6 +275,17 @@ unsafe extern "system" fn window_proc(
     match message {
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_ERASEBKGND => 1,
+        WM_APP_FRAME if !renderer.is_null() => {
+            let parent = GetParent(hwnd);
+            if IsWindowVisible(parent) == 0 || IsIconic(parent) != 0 {
+                (*renderer).metrics = None;
+                return 0;
+            }
+            if (*renderer).update(hwnd) {
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
         WM_TIMER if wparam == TIMER && !renderer.is_null() => {
             let parent = GetParent(hwnd);
             if IsWindowVisible(parent) == 0 || IsIconic(parent) != 0 {
@@ -276,7 +311,7 @@ unsafe extern "system" fn window_proc(
                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOREDRAW,
                 ) != 0;
             }
-            if (*renderer).update() || resized {
+            if (*renderer).update(hwnd) || resized {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -340,13 +375,14 @@ unsafe fn create(parent: HWND, active: impl Fn() -> Option<Arc<Bridge>> + Send +
     let renderer = Box::new(Renderer {
         active: Box::new(active),
         bridge: None,
+        watcher: None,
         frame: Arc::default(),
         shown: 0,
         metrics: None,
     });
     // The UI thread owns this state until the child receives WM_NCDESTROY.
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(renderer) as isize);
-    if SetTimer(hwnd, TIMER, 16, None) == 0
+    if SetTimer(hwnd, TIMER, 50, None) == 0
         || SetWindowPos(
             hwnd,
             HWND_BOTTOM,
@@ -466,6 +502,7 @@ mod tests {
             let mut renderer = Renderer {
                 active: Box::new(|| None),
                 bridge: None,
+                watcher: None,
                 frame: Arc::new(frame),
                 shown: 0,
                 metrics: None,

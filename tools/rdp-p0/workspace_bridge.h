@@ -25,6 +25,7 @@ static int workspace_nonblocking(SOCKET fd) { u_long value=1; return ioctlsocket
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 typedef int workspace_socket_t;
@@ -44,6 +45,13 @@ static unsigned char *workspace_latest;
 static size_t workspace_latest_size;
 static unsigned char *workspace_cursor;
 static size_t workspace_cursor_size;
+#define WORKSPACE_SHM_SLOT_BYTES (4096u * 2160u * 4u)
+#define WORKSPACE_SHM_TOTAL_BYTES (2u * WORKSPACE_SHM_SLOT_BYTES)
+static unsigned char *workspace_shm;
+static unsigned workspace_shm_slot;
+#ifdef _WIN32
+static HANDLE workspace_shm_mapping;
+#endif
 static unsigned char *workspace_stats;
 static size_t workspace_stats_size;
 static BOOL workspace_cursor_enabled;
@@ -127,7 +135,8 @@ static DWORD WINAPI workspace_send_frames(void *unused) {
     while(!workspace_stopped()) {
         if(WaitForSingleObject(workspace_event,INFINITE)!=WAIT_OBJECT_0)break;
         ULONGLONG now=workspace_clock_ms();
-        DWORD delay=workspace_delay_ms(last,now,probe_workspace_active()?workspace_active_interval:400);
+        DWORD active_interval=workspace_shm?0:workspace_active_interval;
+        DWORD delay=workspace_delay_ms(last,now,probe_workspace_active()?active_interval:400);
         if(delay){
 #ifdef _WIN32
             LARGE_INTEGER due;
@@ -173,6 +182,45 @@ static DWORD WINAPI workspace_send_frames(void *unused) {
     return 0;
 }
 
+static void workspace_open_shm(void) {
+#ifdef _WIN32
+    wchar_t path[32768];
+    DWORD n=GetEnvironmentVariableW(L"CALABI_RDP_WORKSPACE_SHM",path,32768);
+    if(!n || n>=32768)return;
+    HANDLE file=CreateFileW(path,GENERIC_READ|GENERIC_WRITE,
+                            FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,
+                            OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+    if(file==INVALID_HANDLE_VALUE)return;
+    HANDLE mapping=CreateFileMappingW(file,NULL,PAGE_READWRITE,
+                                      0,WORKSPACE_SHM_TOTAL_BYTES,NULL);
+    CloseHandle(file);
+    if(!mapping)return;
+    unsigned char *view=(unsigned char *)MapViewOfFile(
+        mapping,FILE_MAP_WRITE,0,0,WORKSPACE_SHM_TOTAL_BYTES);
+    if(!view){CloseHandle(mapping);return;}
+    workspace_shm_mapping=mapping;
+    workspace_shm=view;
+#else
+    const char *path=getenv("CALABI_RDP_WORKSPACE_SHM");
+    if(!path || !*path)return;
+    int fd=open(path,O_RDWR);
+    if(fd<0)return;
+    void *view=mmap(NULL,WORKSPACE_SHM_TOTAL_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+    close(fd);
+    if(view==MAP_FAILED)return;
+    workspace_shm=(unsigned char *)view;
+#endif
+}
+
+static void workspace_close_shm(void) {
+#ifdef _WIN32
+    if(workspace_shm){UnmapViewOfFile(workspace_shm);workspace_shm=NULL;}
+    if(workspace_shm_mapping){CloseHandle(workspace_shm_mapping);workspace_shm_mapping=NULL;}
+#else
+    if(workspace_shm){munmap(workspace_shm,WORKSPACE_SHM_TOTAL_BYTES);workspace_shm=NULL;}
+#endif
+}
+
 static void workspace_finish(void) {
     if(workspace_fd==WORKSPACE_INVALID)return;
     InterlockedExchange(&workspace_stopping,1);
@@ -191,6 +239,7 @@ static void workspace_finish(void) {
     free(workspace_cursor);
     free(workspace_stats);
     workspace_latest=workspace_cursor=workspace_stats=NULL;
+    workspace_close_shm();
     DeleteCriticalSection(&workspace_lock);
 #ifdef _WIN32
     WSACleanup();
@@ -229,6 +278,7 @@ static int workspace_start(void) {
         workspace_close_socket(fd);goto failed;
     }
     InitializeCriticalSection(&workspace_lock);
+    workspace_open_shm();
     const char *cursor=getenv("CALABI_RDP_WORKSPACE_CURSOR");
     workspace_cursor_enabled=cursor && !strcmp(cursor,"1");
     // WinPR on macOS does not implement auto-reset events.
@@ -331,6 +381,28 @@ static void workspace_register_cursor(rdpContext *context) {
 static void workspace_publish(const uint8_t *pixels,unsigned width,unsigned height,unsigned stride) {
     if(workspace_fd==WORKSPACE_INVALID || workspace_stopped() || width>4096 || height>4096)return;
     size_t row=(size_t)width*4, size=row*height;
+    if(workspace_shm && size>0 && size<=WORKSPACE_SHM_SLOT_BYTES){
+        unsigned slot=workspace_shm_slot;
+        workspace_shm_slot^=1u;
+        size_t offset=(size_t)slot*WORKSPACE_SHM_SLOT_BYTES;
+        unsigned char *dst=workspace_shm+offset;
+        if(stride==row)memcpy(dst,pixels,size);
+        else for(unsigned y=0;y<height;y++)memcpy(dst+y*row,pixels+(size_t)y*stride,row);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        // Frame dimensions (0, 2) mark a 20-byte shared-memory frame notification.
+        unsigned char *notify=malloc(32);
+        if(!notify)return;
+        workspace_u32(notify,0);workspace_u32(notify+4,2);workspace_u32(notify+8,20);
+        workspace_u32(notify+12,width);workspace_u32(notify+16,height);
+        workspace_u32(notify+20,slot);workspace_u32(notify+24,(unsigned)offset);
+        workspace_u32(notify+28,(unsigned)size);
+        EnterCriticalSection(&workspace_lock);
+        if(!workspace_latest && !workspace_cursor && !workspace_stats)SetEvent(workspace_event);
+        free(workspace_latest);
+        workspace_latest=notify;workspace_latest_size=32;
+        LeaveCriticalSection(&workspace_lock);
+        return;
+    }
     unsigned char *frame=malloc(12+size);
     if(!frame)return;
     workspace_u32(frame,width);workspace_u32(frame+4,height);workspace_u32(frame+8,(unsigned)size);

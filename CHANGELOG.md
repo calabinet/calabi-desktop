@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.7.0 — 2026-12-10
+
+- **Changed** — Windows and macOS remote desktop sessions use double-buffered shared memory for local frame transport and updated native presentation.
+- **Added** — The local console shows HTTPS certificate coverage and issuance status when creating and viewing endpoints.
+- **Fixed** — Mesh discovery tolerates transient STUN failures and retries a stuck direct path with a new local UDP port without intentionally disrupting healthy direct peers.
+- **Changed** — Bundles Calabi core 2.14.0.
+
+Install over the existing application to retain identity, credentials and preferences. Windows x64 and macOS universal packages share this version.
+
+## 3.6.1 — 2026-12-07
+
+- **Added** — Remote desktop connection information is available in a dedicated panel.
+- **Changed** — Initial display sizing avoids a redundant remote desktop resolution change.
+
 ## 3.6.0 — 2026-12-06
 
 - **Added** — Device public keys are registered and proved automatically on platform sign-in, with administrator recovery for a replaced key.

@@ -1,17 +1,48 @@
 #import <AppKit/AppKit.h>
+#import <CoreVideo/CoreVideo.h>
 #import <QuartzCore/QuartzCore.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 
 typedef void (*CalabiRelease)(void *);
 typedef void (*CalabiTick)(void *, void *);
 
-@interface CalabiRdpView : NSView
+@interface CalabiRdpView : NSView {
+@public
+    atomic_bool _framePending;
+}
 @property(nonatomic) void *context;
 @property(nonatomic) CalabiTick tick;
 @property(nonatomic) CalabiRelease releaseContext;
 @property(nonatomic, strong) NSTimer *timer;
+@property(nonatomic) CVDisplayLinkRef displayLink;
 @end
+
+static CVReturn display_link_callback(
+    CVDisplayLinkRef displayLink,
+    const CVTimeStamp *inNow,
+    const CVTimeStamp *inOutputTime,
+    CVOptionFlags flagsIn,
+    CVOptionFlags *flagsOut,
+    void *context
+) {
+    (void)displayLink; (void)inNow; (void)inOutputTime; (void)flagsIn; (void)flagsOut;
+    CalabiRdpView *view = (__bridge CalabiRdpView *)context;
+    if (!view || atomic_exchange(&view->_framePending, true)) {
+        return kCVReturnSuccess;
+    }
+    __weak CalabiRdpView *weakView = view;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CalabiRdpView *strong = weakView;
+        if (!strong) return;
+        atomic_store(&strong->_framePending, false);
+        if (strong.window.isVisible && !strong.window.isMiniaturized) {
+            strong.tick(strong.context, (__bridge void *)strong);
+        }
+    });
+    return kCVReturnSuccess;
+}
 
 @implementation CalabiRdpView
 - (NSView *)hitTest:(NSPoint)point {
@@ -20,11 +51,49 @@ typedef void (*CalabiTick)(void *, void *);
     return nil;
 }
 
-- (void)viewDidMoveToWindow {
-    [super viewDidMoveToWindow];
+- (void)stopRefresh {
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:NSWindowDidChangeScreenNotification object:nil];
+    if (_displayLink) {
+        CVDisplayLinkStop(_displayLink);
+        CVDisplayLinkRelease(_displayLink);
+        _displayLink = NULL;
+    }
     [self.timer invalidate];
     self.timer = nil;
+    atomic_store(&_framePending, false);
+}
+
+- (void)syncDisplayLinkScreen {
+    if (!_displayLink || !self.window.screen) return;
+    NSNumber *screenNumber = self.window.screen.deviceDescription[@"NSScreenNumber"];
+    if (screenNumber) {
+        CVDisplayLinkSetCurrentCGDisplay(_displayLink, (CGDirectDisplayID)screenNumber.unsignedIntValue);
+    }
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)note {
+    (void)note;
+    [self syncDisplayLinkScreen];
+}
+
+- (void)viewDidMoveToWindow {
+    [super viewDidMoveToWindow];
+    [self stopRefresh];
     if (!self.window) return;
+    CVDisplayLinkRef link = NULL;
+    if (CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess && link) {
+        _displayLink = link;
+        [self syncDisplayLinkScreen];
+        if (CVDisplayLinkSetOutputCallback(link, display_link_callback, (__bridge void *)self) == kCVReturnSuccess
+            && CVDisplayLinkStart(link) == kCVReturnSuccess) {
+            [[NSNotificationCenter defaultCenter] addObserver:self
+                selector:@selector(windowDidChangeScreen:)
+                name:NSWindowDidChangeScreenNotification
+                object:self.window];
+            return;
+        }
+        [self stopRefresh];
+    }
     __weak CalabiRdpView *weakView = self;
     self.timer = [NSTimer timerWithTimeInterval:1.0 / 60.0 repeats:YES block:^(NSTimer *timer) {
         (void)timer;
@@ -37,7 +106,7 @@ typedef void (*CalabiTick)(void *, void *);
 }
 
 - (void)dealloc {
-    [_timer invalidate];
+    [self stopRefresh];
     if (_releaseContext) _releaseContext(_context);
 }
 @end

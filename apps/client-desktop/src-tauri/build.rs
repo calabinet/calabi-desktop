@@ -32,7 +32,7 @@ fn main() {
             .file("src/macos_rdp_view.m")
             .flag("-fobjc-arc")
             .compile("calabi_rdp_view");
-        for framework in ["AppKit", "CoreGraphics", "QuartzCore"] {
+        for framework in ["AppKit", "CoreGraphics", "CoreVideo", "QuartzCore"] {
             println!("cargo:rustc-link-lib=framework={framework}");
         }
     }

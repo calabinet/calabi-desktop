@@ -17,6 +17,134 @@ use tokio::{
 
 const MAX_SIDE: u32 = 4096;
 const MAX_CURSOR_SIDE: usize = 128;
+const SHM_SLOT_BYTES: usize = 4096 * 2160 * 4;
+const SHM_TOTAL_BYTES: usize = 2 * SHM_SLOT_BYTES;
+
+struct SharedFrameBuffer {
+    ptr: *const u8,
+    len: usize,
+    #[cfg(windows)]
+    mapping: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// The mapped memory is read-only from the parent and lives until Drop.
+unsafe impl Send for SharedFrameBuffer {}
+unsafe impl Sync for SharedFrameBuffer {}
+
+impl SharedFrameBuffer {
+    fn create(path: &std::path::Path) -> Option<Arc<Self>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .ok()?;
+        file.set_len(SHM_TOTAL_BYTES as u64).ok()?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Memory::{
+                    CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, PAGE_READWRITE,
+                },
+            };
+            let mapping = unsafe {
+                CreateFileMappingW(
+                    file.as_raw_handle(),
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    SHM_TOTAL_BYTES as u32,
+                    std::ptr::null(),
+                )
+            };
+            if mapping.is_null() {
+                return None;
+            }
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, SHM_TOTAL_BYTES) };
+            if view.Value.is_null() {
+                unsafe { CloseHandle(mapping) };
+                return None;
+            }
+            Some(Arc::new(Self {
+                ptr: view.Value.cast::<u8>(),
+                len: SHM_TOTAL_BYTES,
+                mapping,
+            }))
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            extern "C" {
+                fn mmap(
+                    addr: *mut std::ffi::c_void,
+                    length: usize,
+                    prot: i32,
+                    flags: i32,
+                    fd: i32,
+                    offset: i64,
+                ) -> *mut std::ffi::c_void;
+            }
+            const PROT_READ: i32 = 1;
+            const MAP_SHARED: i32 = 1;
+            let ptr = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    SHM_TOTAL_BYTES,
+                    PROT_READ,
+                    MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if ptr == usize::MAX as *mut std::ffi::c_void {
+                return None;
+            }
+            Some(Arc::new(Self {
+                ptr: ptr.cast::<u8>(),
+                len: SHM_TOTAL_BYTES,
+            }))
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = file;
+            None
+        }
+    }
+
+    fn slice(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        let end = offset.checked_add(len)?;
+        if end > self.len {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(self.ptr.add(offset), len) })
+    }
+}
+
+impl Drop for SharedFrameBuffer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::{
+                Foundation::CloseHandle,
+                System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS},
+            };
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.ptr as *mut std::ffi::c_void,
+            });
+            CloseHandle(self.mapping);
+        }
+        #[cfg(unix)]
+        unsafe {
+            extern "C" {
+                fn munmap(addr: *mut std::ffi::c_void, length: usize) -> i32;
+            }
+            munmap(self.ptr as *mut std::ffi::c_void, self.len);
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Selection {
@@ -85,11 +213,16 @@ impl Bridge {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let active = directory.path().join("active");
         std::fs::write(&active, b"0").map_err(|error| error.to_string())?;
+        let shm_path = directory.path().join("frame.shm");
+        let shm = SharedFrameBuffer::create(&shm_path);
         command
             .env("CALABI_RDP_WORKSPACE_PORT", port.to_string())
             .env("CALABI_RDP_WORKSPACE_TOKEN", &token)
             .env("CALABI_RDP_WORKSPACE_CURSOR", "1")
             .env("CALABI_RDP_WORKSPACE_ACTIVE", &active);
+        if shm.is_some() {
+            command.env("CALABI_RDP_WORKSPACE_SHM", &shm_path);
+        }
 
         {
             let classic = std::env::args_os().any(|arg| arg == "--rdp-classic");
@@ -190,6 +323,44 @@ impl Bridge {
                         stats.desktop_width = u32::from_le_bytes(payload[24..28].try_into().unwrap());
                         stats.desktop_height = u32::from_le_bytes(payload[28..32].try_into().unwrap());
                         stats.has_stats = true;
+                        continue;
+                    }
+                    if width == 0 && height == 2 {
+                        if len != 20 {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        let mut payload = [0u8; 20];
+                        reader.read_exact(&mut payload).await?;
+                        let fw = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+                        let fh = u32::from_le_bytes(payload[4..8].try_into().unwrap());
+                        let slot = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                        let offset = u32::from_le_bytes(payload[12..16].try_into().unwrap()) as usize;
+                        let byte_len = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                        let Some(buffer) = shm.as_ref() else {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        };
+                        if !(1..=MAX_SIDE).contains(&fw)
+                            || !(1..=MAX_SIDE).contains(&fh)
+                            || slot > 1
+                            || offset != (slot as usize) * SHM_SLOT_BYTES
+                            || byte_len != (fw as usize) * (fh as usize) * 4
+                        {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        }
+                        std::sync::atomic::fence(Ordering::Acquire);
+                        let Some(pixels) = buffer.slice(offset, byte_len) else {
+                            return Err(std::io::ErrorKind::InvalidData.into());
+                        };
+                        let mut bytes = Vec::with_capacity(12 + byte_len);
+                        revision = revision.wrapping_add(1).max(1);
+                        bytes.extend_from_slice(&revision.to_le_bytes());
+                        bytes.extend_from_slice(&fw.to_le_bytes());
+                        bytes.extend_from_slice(&fh.to_le_bytes());
+                        bytes.extend_from_slice(pixels);
+                        *latest.lock().unwrap() = Arc::new(bytes);
+                        frame_counter.fetch_add(1, Ordering::Relaxed);
+                        #[cfg(windows)]
+                        notify_update.send_replace(());
                         continue;
                     }
                     if !(1..=MAX_SIDE).contains(&width)
@@ -377,6 +548,11 @@ impl Bridge {
     pub fn cursor(&self, revision: u32) -> Option<Vec<u8>> {
         let cursor = self.cursor.lock().unwrap();
         (cursor.revision != revision && !cursor.bytes.is_empty()).then(|| cursor.bytes.clone())
+    }
+
+    #[cfg(windows)]
+    pub fn subscribe_updates(&self) -> watch::Receiver<()> {
+        self.updates.subscribe()
     }
 
     #[cfg(windows)]
@@ -599,6 +775,32 @@ mod tests {
             assert_eq!(stats.graphics_mode, 3);
             assert_eq!(stats.codecs_seen, 1u32 << 15);
 
+            // Verify shared-memory zero-TCP-payload frame notifications on both ping-pong slots.
+            let shm_path = env("CALABI_RDP_WORKSPACE_SHM");
+            let mut shm_file = OpenOptions::new().read(true).write(true).open(&shm_path).unwrap();
+            use std::io::Seek;
+            for (slot, pixel) in [(0u32, [11u8, 22, 33, 255]), (1u32, [44u8, 55, 66, 255])] {
+                let offset = (slot as usize) * SHM_SLOT_BYTES;
+                shm_file.seek(std::io::SeekFrom::Start(offset as u64)).unwrap();
+                shm_file.write_all(&pixel).unwrap();
+                shm_file.flush().unwrap();
+                let mut notify = Vec::with_capacity(32);
+                for field in [0u32, 2, 20, 1, 1, slot, offset as u32, 4] {
+                    notify.extend_from_slice(&field.to_le_bytes());
+                }
+                peer.write_all(&notify).await.unwrap();
+                let expected_rev = 2 + slot;
+                let shm_frame = loop {
+                    let f = bridge.latest_frame();
+                    if frame_revision(&f) == expected_rev {
+                        break f;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                assert_eq!(&shm_frame[12..16], &pixel);
+            }
+            assert_eq!(bridge.stats().frames, 3);
+
             bridge.resize(1024, 576, 100, false);
             bridge.resize(1440, 900, 200, true);
             bridge.select(true).unwrap();
@@ -641,7 +843,7 @@ mod tests {
                 peer.write_all(&vec![0x7f; size as usize]).await.unwrap();
                 let frame = loop {
                     let frame = bridge.latest_frame();
-                    if frame_revision(&frame) == 2 {
+                    if frame_revision(&frame) == 4 {
                         break frame;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
