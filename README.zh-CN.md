@@ -43,7 +43,7 @@ Calabi Desktop 为 Calabi 守护进程和本地 Web 控制台提供原生桌面�
 前往 **[GitHub Releases](https://github.com/calabinet/calabi-desktop/releases/latest)** 或 `download.calabi.net/desktop` 获取 Windows x64 安装包（`.exe`）与 macOS 通用安装包（`.pkg`），每次发布均附 `SHA256SUMS` 与签名构建清单（`build-manifest.json` 与 `.sig`）。
 
 > [!NOTE]
-> 安装包目前尚未进行 Windows Authenticode 或 Apple Developer ID 代码签名，首次打开时 Windows SmartScreen 或 macOS Gatekeeper 可能会弹出提示。发布的 Ed25519 签名用于校验构建产物和更新清单完整性。
+> macOS 安装包从 3.8.0 起使用 Apple Developer ID 证书签名并经过公证。Windows 安装包尚未进行 Authenticode 代码签名，首次打开时 SmartScreen 可能会弹出提示。发布的 Ed25519 签名用于校验构建产物和更新清单完整性。
 
 ## Calabi 仓库导航
 

@@ -43,7 +43,7 @@ See [apps/client-desktop/README.md](apps/client-desktop/README.md) for the appli
 Install the Windows x64 installer (`.exe`) or macOS universal package (`.pkg`) from **[GitHub Releases](https://github.com/calabinet/calabi-desktop/releases/latest)** or `download.calabi.net/desktop`. Each release includes `SHA256SUMS` and signed build provenance (`build-manifest.json` + `.sig`).
 
 > [!NOTE]
-> Installers are not yet signed with Windows Authenticode or Apple Developer ID certificates, so Windows SmartScreen and macOS Gatekeeper may show a warning on first open. Ed25519 signatures verify release integrity and update manifests.
+> From 3.8.0 the macOS package is signed with an Apple Developer ID certificate and notarized. The Windows installer is not yet signed with an Authenticode certificate, so SmartScreen may show a warning on first open. Ed25519 signatures verify release integrity and update manifests.
 
 ## Calabi repositories
 

@@ -1,6 +1,6 @@
 # Changelog
 
-## 3.8.0 — Unreleased
+## 3.8.0 — 2026-12-29
 
 - **Fixed** — The local console showed its log, which contained the generated unlock secret, to other machines without asking for it. This concerned only computers where `CALABI_STATUS_ADDR` makes the console reachable from other machines; the default is not affected.
 - **Added** — Remote control of your own Mac from Windows and macOS, with nobody at the Mac: a cover hides its screens and local input is blocked while you work, and it locks when the session ends. It is off until the owner turns it on at that Mac and grants screen recording and accessibility access. Needs macOS 12.3 or later on the controlled Mac.
