@@ -1,0 +1,74 @@
+;
+; CalabiVirtualDisplay.inf
+; UMDF 2.0 + IddCx 1.4 Virtual Display Driver for Calabi Remote Desktop
+;
+
+[Version]
+Signature="$Windows NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+ClassVer=2.0
+Provider=%ManufacturerName%
+CatalogFile=CalabiVirtualDisplay.cat
+DriverVer=12/24/2026,1.0.0.6
+PnpLockdown=1
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceName%=CalabiVdd_Install,Root\CalabiVirtualDisplay
+
+[CalabiVdd_Install.NT]
+CopyFiles=UMDriverCopy
+FeatureScore=F9
+
+[CalabiVdd_Install.NT.HW]
+AddReg=CalabiVdd_Hardware_AddReg
+
+[CalabiVdd_Hardware_AddReg]
+; Indirect display drivers must declare UpperFilters = IndirectKmd.
+HKR,,"UpperFilters",0x00010000,"IndirectKmd"
+HKR,,"Security",,"D:P(A;;GA;;;WD)"
+
+[CalabiVdd_Install.NT.Services]
+AddService=WUDFRd,0x000001fa,WUDFRD_ServiceInstall
+
+[CalabiVdd_Install.NT.Wdf]
+UmdfService=CalabiVirtualDisplay,CalabiVdd_WdfInstall
+UmdfServiceOrder=CalabiVirtualDisplay
+UmdfKernelModeClientPolicy=AllowKernelModeClients
+UmdfHostProcessSharing=ProcessSharingDisabled
+UmdfImpersonationLevel=Identification
+
+[CalabiVdd_WdfInstall]
+UmdfLibraryVersion=2.31.0
+ServiceBinary=%12%\UMDF\CalabiVirtualDisplay.dll
+; Windows always registers the IddCx class extension service under the name "IddCx0102"
+; even for IddCx 1.4+ drivers (runtime version negotiation happens via IddBindInfo).
+UmdfExtensions=IddCx0102
+
+[WUDFRD_ServiceInstall]
+DisplayName=%WudfRdDisplayName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\WUDFRd.sys
+
+[DestinationDirs]
+UMDriverCopy=12,UMDF
+
+[UMDriverCopy]
+CalabiVirtualDisplay.dll
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+CalabiVirtualDisplay.dll=1
+
+[Strings]
+ManufacturerName="Calabi"
+DiskName="Calabi Virtual Display Installation Disk"
+WudfRdDisplayName="Windows Driver Foundation - User-mode Driver Framework Reflector"
+DeviceName="Calabi Virtual Display Adapter"

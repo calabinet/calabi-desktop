@@ -32,6 +32,7 @@ Calabi Desktop wraps the Calabi daemon and local web console in a native desktop
 - **System service & tray** — installs the `calabi` daemon as a Windows service or macOS LaunchDaemon so endpoints and the WireGuard mesh stay running even when the window is closed.
 - **Endpoints & private mesh** — create and inspect HTTP/TCP/UDP endpoints for local development and connect your own machines over a private WireGuard mesh from the embedded console.
 - **Native Windows RDP & Linux SSH/SFTP** — start remote desktop or SSH terminal sessions (with SFTP file management) directly from a mesh device's **More** menu. Works on both self-hosted networks (with approved devices, permitted access rules, and valid credentials) and calabi.net.
+- **Remote control of your own computers** — see and control your own Mac (macOS 12.3 or later), or use a high frame rate connection to your own Windows computers, with nobody at the other end. Both are off until turned on at the computer to be controlled.
 - **Mesh file transfers** — send files between mesh devices from **Mesh → File transfers**, and copy files in either direction during RDP sessions where permitted.
 - **Independent versioning** — the desktop version lives in `apps/client-desktop/VERSION`, while `apps/client-desktop/core-source.json` pins the shared Go core from [calabinet/calabi](https://github.com/calabinet/calabi) to a complete public commit.
 

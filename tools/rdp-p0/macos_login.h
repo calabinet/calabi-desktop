@@ -1,5 +1,6 @@
 // AppKit presentation of the shared Windows login design.
 #include "rdp_locale.h"
+#include "rdp_switch.h"
 #include "probe.h"
 #include <math.h>
 static NSColor *LoginColor(int r, int g, int b) {
@@ -20,6 +21,8 @@ static unsigned LoginPortValue(NSString *text) {
 @end
 
 @interface LoginSurface : NSView
+// Only the SSH login has a port row; the others get a shorter card.
+@property BOOL compact;
 @end
 @implementation LoginSurface
 - (BOOL)isFlipped { return YES; }
@@ -31,7 +34,7 @@ static unsigned LoginPortValue(NSString *text) {
     [body drawInRect:self.bounds angle:45];
     NSGradient *header = [[NSGradient alloc] initWithStartingColor:LoginColor(34,60,91) endingColor:LoginColor(23,40,62)];
     [header drawInRect:NSMakeRect(0,0,self.bounds.size.width,104) angle:0];
-    NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(18,120,364,133) xRadius:11 yRadius:11];
+    NSBezierPath *card = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(18,120,364,self.compact ? 93 : 133) xRadius:11 yRadius:11];
     [NSColor.whiteColor setFill]; [card fill];
     [LoginColor(226,232,240) setStroke]; [card stroke];
     for (NSView *view in self.subviews) {
@@ -91,12 +94,25 @@ static unsigned LoginPortValue(NSString *text) {
 @property(nonatomic, strong) NSButton *remember;
 @property(nonatomic, strong) NSButton *audio;
 @property(nonatomic, strong) NSButton *forgetButton;
+// The Mac login: the shell keeps the password, and says for which account.
+@property(nonatomic, copy) NSString *savedAccount;
 @property(nonatomic, copy) void (^submit)(unsigned port);
 @property(nonatomic, copy) void (^dismiss)(void);
 @property(nonatomic, copy) void (^forget)(unsigned port);
 @property(nonatomic, readonly) BOOL ssh;
+// Remote login to a Mac: account and password only. The port
+// field exists but is not shown; it carries the Mac agent's fixed port.
+@property(nonatomic, readonly) BOOL mac;
 @property BOOL connecting;
+// Remote login to a Windows computer that takes both ways in: the RDP session this helper runs, or
+// the shell's high frame rate session, which this window then only signs in to.
+@property(nonatomic, strong) LoginButton *modeButton;
+@property(nonatomic, strong) NSTextField *modeHint;
+@property(nonatomic) BOOL nativeMode;
+@property(nonatomic) BOOL handedOff;
+- (void)offerNative:(BOOL)chosen;
 - (instancetype)initWithName:(NSString *)name host:(NSString *)host ssh:(BOOL)ssh;
+- (instancetype)initWithName:(NSString *)name host:(NSString *)host ssh:(BOOL)ssh mac:(BOOL)mac;
 - (void)applyPortHint:(NSString *)hint;
 - (void)setStatus:(NSString *)status;
 - (void)setPasswordHint:(NSString *)hint;
@@ -121,9 +137,14 @@ static unsigned LoginPortValue(NSString *text) {
     return [self initWithName:name host:host ssh:NO];
 }
 - (instancetype)initWithName:(NSString *)name host:(NSString *)host ssh:(BOOL)ssh {
+    return [self initWithName:name host:host ssh:ssh mac:NO];
+}
+- (instancetype)initWithName:(NSString *)name host:(NSString *)host ssh:(BOOL)ssh mac:(BOOL)mac {
     if ((self = [super init])) {
         _ssh = ssh;
-        CGFloat height = ssh ? 334 : 358;
+        _mac = mac;
+        BOOL portless = mac || !ssh;
+        CGFloat height = mac ? 342 : ssh ? 334 : 318;
         self.panel = [[LoginPanel alloc] initWithContentRect:NSMakeRect(0,0,400,height)
             styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
         self.panel.delegate = self;
@@ -132,6 +153,7 @@ static unsigned LoginPortValue(NSString *text) {
         self.panel.hasShadow = YES; self.panel.movableByWindowBackground = YES;
         self.panel.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         LoginSurface *surface = [[LoginSurface alloc] initWithFrame:NSMakeRect(0,0,400,height)];
+        surface.compact = portless;
         surface.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         self.panel.contentView = surface;
         [self label:RDP_NS(Login) rect:NSMakeRect(20,13,330,18) size:11 color:LoginColor(193,206,221)];
@@ -139,7 +161,7 @@ static unsigned LoginPortValue(NSString *text) {
             rect:NSMakeRect(67,45,310,27) size:20 color:LoginColor(244,247,252)];
         device.font = [NSFont systemFontOfSize:20 weight:NSFontWeightMedium];
         [self label:host rect:NSMakeRect(67,75,310,17) size:11 color:LoginColor(181,198,217)];
-        NSArray<NSString *> *fieldLabels = @[RDP_NS(Account), RDP_NS(Password), RDP_NS(Port)];
+        NSArray<NSString *> *fieldLabels = portless ? @[RDP_NS(Account), RDP_NS(Password)] : @[RDP_NS(Account), RDP_NS(Password), RDP_NS(Port)];
         const CGFloat labelX = 30, fontSize = 12;
         NSFont *fieldFont = [NSFont systemFontOfSize:fontSize];
         NSDictionary *labelAttributes = @{NSFontAttributeName:fieldFont};
@@ -157,6 +179,7 @@ static unsigned LoginPortValue(NSString *text) {
         self.port = [[NSTextField alloc] initWithFrame:NSMakeRect(fieldX,215,fieldWidth,23)];
         for (NSTextField *field in @[self.account,self.password,self.port]) {
             field.bordered = NO; field.drawsBackground = NO;
+            if (portless && field == self.port) continue; // not shown
             field.textColor = LoginColor(38,55,75);
             field.font = [NSFont systemFontOfSize:13];
             field.identifier = @"login-input";
@@ -165,25 +188,28 @@ static unsigned LoginPortValue(NSString *text) {
             [self.panel.contentView addSubview:field];
         }
         self.account.placeholderString = ssh ? @"" : RDP_NS(AccountPlaceholder);
-        [self setPasswordHint:ssh ? RDP_NS(SshSavedOrKeyHint) : RDP_NS(PasswordPlaceholder)];
+        [self setPasswordHint:ssh && !mac ? RDP_NS(SshSavedOrKeyHint) : RDP_NS(PasswordPlaceholder)];
         self.account.accessibilityLabel = fieldLabels[0];
         self.password.accessibilityLabel = fieldLabels[1];
-        self.port.accessibilityLabel = fieldLabels[2];
+        if (fieldLabels.count > 2) self.port.accessibilityLabel = fieldLabels[2];
         [self applyPortHint:nil];
-        self.hint = [self label:@"" rect:NSMakeRect(20,260,360,34) size:11 color:LoginColor(159,69,44)];
+        self.hint = [self label:@"" rect:NSMakeRect(20,portless ? 220 : 260,360,34) size:11 color:LoginColor(159,69,44)];
         self.hint.cell.usesSingleLineMode = NO;
         self.hint.maximumNumberOfLines = 2;
         self.hint.lineBreakMode = NSLineBreakByWordWrapping;
-        if (!ssh) {
+        if (!ssh || mac) {
             self.files = [NSButton checkboxWithTitle:RDP_NS(AllowFiles) target:nil action:nil];
             self.files.state = NSControlStateValueOn;
             self.files.frame = NSMakeRect(20,0,360,22);
             self.files.font = [NSFont systemFontOfSize:12];
             [self.panel.contentView addSubview:self.files];
-            self.audio = [NSButton checkboxWithTitle:RDP_NS(PlayRemoteAudio) target:nil action:nil];
+        }
+        if (!ssh || mac) {
+            // The Mac login has the sound option too; unticked by default.
+            self.audio = [NSButton checkboxWithTitle:RDP_NS(PlayRemoteAudio) target:self action:@selector(soundChanged:)];
             self.audio.state = NSControlStateValueOff;
-            self.audio.frame = self.files.frame;
-            self.audio.font = self.files.font;
+            self.audio.frame = NSMakeRect(20,0,360,22);
+            self.audio.font = [NSFont systemFontOfSize:12];
             [self.panel.contentView addSubview:self.audio];
         }
         self.remember = [NSButton checkboxWithTitle:RDP_NS(Remember) target:nil action:nil];
@@ -211,7 +237,7 @@ static unsigned LoginPortValue(NSString *text) {
         close.header = YES;
         close.accessibilityLabel = RDP_NS(Close);
         self.account.nextKeyView = self.password;
-        self.password.nextKeyView = self.port;
+        self.password.nextKeyView = portless ? self.files : self.port;
         self.port.nextKeyView = self.files ?: self.remember;
         self.files.nextKeyView = self.audio;
         self.audio.nextKeyView = self.remember;
@@ -224,11 +250,19 @@ static unsigned LoginPortValue(NSString *text) {
 }
 - (void)applyPortHint:(NSString *)hint {
     unsigned port = LoginPortValue(hint);
-    self.port.stringValue = [NSString stringWithFormat:@"%u", port ?: (self.ssh ? 22u : PROBE_RDP_DEFAULT_PORT)];
+    self.port.stringValue = [NSString stringWithFormat:@"%u", port ?: (self.mac ? 17403u : self.ssh ? 22u : PROBE_RDP_DEFAULT_PORT)];
 }
 - (void)setPasswordHint:(NSString *)hint {
     self.password.placeholderString = hint;
     self.password.toolTip = hint;
+}
+- (void)refreshSavedHint {
+    if (!self.mac) return;
+    BOOL saved = self.savedAccount.length && [self.account.stringValue isEqualToString:self.savedAccount];
+    [self setPasswordHint:saved ? RDP_NS(UseSaved) : RDP_NS(PasswordPlaceholder)];
+}
+- (void)controlTextDidChange:(NSNotification *)notification {
+    if (notification.object == self.account) [self refreshSavedHint];
 }
 - (void)setStatus:(NSString *)status {
     self.hint.stringValue = status;
@@ -237,12 +271,19 @@ static unsigned LoginPortValue(NSString *text) {
     if (self.files) {
         [self.files setFrameOrigin:NSMakePoint(20,rememberTop)];
         rememberTop += 24;
+    }
+    if (self.audio) {
         [self.audio setFrameOrigin:NSMakePoint(20,rememberTop)];
         rememberTop += 24;
     }
     [self.remember setFrameOrigin:NSMakePoint(NSMinX(self.remember.frame),rememberTop)];
     [self.forgetButton setFrameOrigin:NSMakePoint(NSMinX(self.forgetButton.frame),rememberTop-2)];
     CGFloat buttonTop = rememberTop + 26;
+    if (self.modeHint) {
+        [self.modeHint setFrameOrigin:NSMakePoint(20,buttonTop)];
+        buttonTop += 20;
+        [self.modeButton setFrameOrigin:NSMakePoint(NSMinX(self.modeButton.frame),buttonTop)];
+    }
     [self.cancelButton setFrameOrigin:NSMakePoint(NSMinX(self.cancelButton.frame),buttonTop)];
     [self.connectButton setFrameOrigin:NSMakePoint(NSMinX(self.connectButton.frame),buttonTop)];
     NSRect frame = self.panel.frame;
@@ -250,6 +291,49 @@ static unsigned LoginPortValue(NSString *text) {
     frame.origin.y = NSMaxY(frame) - height;
     frame.size.height = height;
     [self.panel setFrame:frame display:self.panel.visible];
+}
+- (NSString *)connectTitle {
+    if (!self.modeButton) return RDP_NS(Connect);
+    return self.nativeMode ? RDP_NS(FrameConnect) : RDP_NS(OfficeConnect);
+}
+- (void)offerNative:(BOOL)chosen {
+    self.nativeMode = chosen;
+    self.modeHint = [self label:@"" rect:NSMakeRect(20,0,360,17) size:11 color:LoginColor(95,109,128)];
+    self.modeHint.alignment = NSTextAlignmentRight;
+    CGFloat arrowWidth = 26, width = NSWidth(self.connectButton.frame);
+    for (NSString *title in @[RDP_NS(OfficeConnect), RDP_NS(FrameConnect)])
+        width = MAX(width, ceil([title sizeWithAttributes:@{NSFontAttributeName:self.connectButton.font}].width) + 24);
+    self.modeButton = [self button:@"▾" rect:NSMakeRect(380-arrowWidth,0,arrowWidth,33) action:@selector(chooseMode:)];
+    self.modeButton.primary = YES;
+    // The arrow takes the right end of the button, one point apart from it.
+    CGFloat right = 380 - arrowWidth - 1;
+    self.connectButton.frame = NSMakeRect(right-width,0,width,33);
+    self.cancelButton.frame = NSMakeRect(right-width-8-NSWidth(self.cancelButton.frame),0,NSWidth(self.cancelButton.frame),33);
+    self.connectButton.nextKeyView = self.modeButton; self.modeButton.nextKeyView = self.cancelButton;
+    [self applyMode];
+    [self setStatus:self.hint.stringValue];
+}
+- (void)applyMode {
+    self.connectButton.title = [self connectTitle];
+    self.modeHint.stringValue = self.nativeMode ? RDP_NS(FrameNote) : RDP_NS(OfficeNote);
+}
+- (void)chooseMode:(id)sender {
+    if (self.connecting || self.handedOff) return;
+    NSMenu *menu = [[NSMenu alloc] init];
+    NSArray<NSString *> *titles = @[RDP_NS(OfficeConnect), RDP_NS(FrameConnect)];
+    NSArray<NSString *> *notes = @[RDP_NS(OfficeNote), RDP_NS(FrameNote)];
+    for (NSUInteger i = 0; i < 2; ++i) {
+        NSMenuItem *item = [menu addItemWithTitle:[NSString stringWithFormat:@"%@ — %@", titles[i], notes[i]]
+            action:@selector(pickMode:) keyEquivalent:@""];
+        item.target = self;
+        item.tag = i;
+        item.state = (NSUInteger)self.nativeMode == i ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    [menu popUpMenuPositioningItem:nil atLocation:NSMakePoint(0,NSHeight(self.modeButton.bounds)+4) inView:self.modeButton];
+}
+- (void)pickMode:(NSMenuItem *)item {
+    self.nativeMode = item.tag == 1;
+    [self applyMode];
 }
 - (unsigned)validatedPort {
     unsigned port = LoginPortValue(self.port.stringValue);
@@ -261,6 +345,32 @@ static unsigned LoginPortValue(NSString *text) {
 }
 - (void)connect:(id)sender {
     if (self.connecting) return;
+    if (!self.ssh && !self.mac && !self.nativeMode && rdp_check_switch()) {
+        unsigned port = [self validatedPort];
+        if (!port) return;
+        self.connecting = YES;
+        self.port.enabled = self.connectButton.enabled = self.modeButton.enabled = NO;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            BOOL disabled = rdp_switch_disabled(port);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.connecting = NO;
+                self.port.enabled = self.connectButton.enabled = YES;
+                self.modeButton.enabled = !self.handedOff;
+                if (!self.panel.isVisible) return;
+                if (!disabled) { [self submitLogin]; return; }
+                NSAlert *alert = [NSAlert new];
+                alert.messageText = RDP_NS(OfficeDisabled);
+                alert.informativeText = self.modeButton ?
+                    [NSString stringWithFormat:@"%@\n\n%@", RDP_NS(OfficeDisabledHelp), RDP_NS(OfficeAlternative)] :
+                    RDP_NS(OfficeDisabledHelp);
+                [alert beginSheetModalForWindow:self.panel completionHandler:nil];
+            });
+        });
+        return;
+    }
+    [self submitLogin];
+}
+- (void)submitLogin {
     if (![self.panel makeFirstResponder:nil]) return;
     if (!self.account.stringValue.length || [self.account.stringValue hasSuffix:@"\\"]) {
         [self setStatus:self.ssh ? RDP_NS(SshInvalidLogin) : RDP_NS(EnterAccount)];
@@ -275,6 +385,7 @@ static unsigned LoginPortValue(NSString *text) {
     self.audio.enabled = NO;
     self.remember.enabled = NO; self.forgetButton.enabled = NO;
     self.connectButton.enabled = NO;
+    self.modeButton.enabled = NO;
     self.connectButton.title = RDP_NS(Connecting);
     [self setStatus:RDP_NS(CheckingLogin)];
     if (self.submit) self.submit(port);
@@ -285,9 +396,15 @@ static unsigned LoginPortValue(NSString *text) {
     self.files.enabled = YES;
     self.audio.enabled = YES;
     self.remember.enabled = YES; self.forgetButton.enabled = YES;
-    self.connectButton.enabled = YES; self.connectButton.title = RDP_NS(Connect);
+    self.connectButton.enabled = YES; self.connectButton.title = [self connectTitle];
+    self.modeButton.enabled = !self.handedOff;
     [self setStatus:message];
     [self.panel makeFirstResponder:self.password];
+}
+// Ticking the sound box also silences the other computer: say so while it is ticked.
+- (void)soundChanged:(id)sender {
+    if (self.audio.state == NSControlStateValueOn) [self setStatus:RDP_NS(SoundMovesHere)];
+    else if ([self.hint.stringValue isEqualToString:RDP_NS(SoundMovesHere)]) [self setStatus:@""];
 }
 - (void)forgetPassword:(id)sender {
     if (self.connecting || !self.forget || ![self.panel makeFirstResponder:nil]) return;

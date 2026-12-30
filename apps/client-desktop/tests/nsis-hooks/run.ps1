@@ -68,6 +68,8 @@ function Build($name, $instdir, $tries, $replacement = $newExe, [switch]$Post, [
         '/DCALABI_SVC_ROOT=HKCU',
         '/DCALABI_NSIS_HOOK_FIXTURE=1',
         '/DCALABI_SVC_KEY=Software\CalabiNsisHookTest\svc',
+        '/DCALABI_ICM_ROOT=HKCU',
+        '/DCALABI_ICM_KEY=Software\CalabiNsisHookTest\icm',
         "/DCALABI_SVC_NAME=$svcName",
         "/DCALABI_UNLOCK_TRIES=$tries"
     )
@@ -194,6 +196,30 @@ function Scenario {
 # daemon and checks the three things that matter afterwards: is the "service"
 # registered, did the installer say so truthfully (exit code), and what did the
 # hook actually run.
+# The restart note: only when this run allowed the black-out AND this computer is controllable.
+function RestartNoteScenario($name, $stored, [bool]$alreadySet, [bool]$expectNote) {
+    if (Test-Path $dirPost) { [System.IO.Directory]::Delete($dirPost, $true) }
+    New-Item -ItemType Directory -Force -Path $dirPost | Out-Null
+    Set-ImagePath $null
+    $icm = 'HKCU:\Software\CalabiNsisHookTest\icm'
+    if ($alreadySet) { New-Item -Path $icm -Force | Out-Null; Set-ItemProperty $icm GdiIcmGammaRange 256 -Type DWord }
+    $env:CALABI_FAKE_INSTALL = 'ok'; $env:CALABI_FAKE_START = 'ok'; $env:CALABI_FAKE_FIREWALL = 'ok'; $env:CALABI_FAKE_ACCESS = 'ok'
+    $env:CALABI_FAKE_REGKEY = $fakeKey; $env:CALABI_FAKE_LOG = $fakeLog
+    $savedProgramData = $env:ProgramData
+    $env:ProgramData = Join-Path $work 'note-programdata'
+    $file = Join-Path $env:ProgramData 'Calabi\win-remote.json'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $file) | Out-Null
+    if (Test-Path $file) { Remove-Item -LiteralPath $file }
+    if ($null -ne $stored) { [System.IO.File]::WriteAllText($file, $stored) }
+    try { $p = Start-Process -FilePath $instPost -ArgumentList '/S' -Wait -PassThru }
+    finally { $env:ProgramData = $savedProgramData }
+    $value = (Get-ItemProperty $icm -ErrorAction SilentlyContinue).GdiIcmGammaRange
+    $note = Test-Path (Join-Path $dirPost 'restart-note.txt')
+    $good = $p.ExitCode -eq 0 -and $value -eq 256 -and $note -eq $expectNote
+    if (-not $good) { $script:failures++ }
+    "{0}  {1}  exit={2} value={3} note={4}" -f $(if ($good) { 'PASS' } else { 'FAIL' }), $name, $p.ExitCode, $value, $note
+}
+
 function PostScenario {
     param($name, $installMode, $startMode, [bool]$preRegistered, [bool]$expectOk, $expectInErrorLog = '', $firewallMode = 'ok', [bool]$legacyFixture = $true, $accessMode = 'ok')
 
@@ -284,6 +310,12 @@ try {
     PostScenario 'registered, but the service will not start'      'ok'     'fail' $false $false 'did not respond'
     PostScenario 'restart permission setup refused' 'ok' 'ok' $false $false 'configure-installed-service' 'ok' $true 'fail'
     PostScenario 'firewall refused: install must report failure'   'ok'     'ok'   $false $false 'firewall policy denied' 'fail'
+    # Byte for byte what Store.Save writes (json.MarshalIndent).
+    $on = "{`n  `"enabled`": true`n}"
+    RestartNoteScenario 'restart note: controllable, newly allowed' $on $false $true
+    RestartNoteScenario 'restart note: already allowed before'      $on $true $false
+    RestartNoteScenario 'restart note: control is off'              ($on -replace 'true','false') $false $false
+    RestartNoteScenario 'restart note: never configured'            $null $false $false
     UninstallScenario $false
     UninstallScenario $true
     UninstallScenario $false $true $false

@@ -2,13 +2,15 @@
 #include <sstream>
 #include <shellapi.h>
 
+// Reads a virtual file through the agent: "mesh" for a mesh copy, "mac" for files copied on a
+// remote Mac. Both answer <kind>_read and <kind>_cancel alike.
 struct MeshCopySource final : RdpSource {
-    std::string offer;
+    std::string offer,kind;
     std::atomic<bool> stopped{false};
-    explicit MeshCopySource(std::string value):offer(std::move(value)){}
+    explicit MeshCopySource(std::string value,std::string source="mesh"):offer(std::move(value)),kind(std::move(source)){}
     HRESULT read(unsigned index,ULONGLONG offset,void *data,ULONG count,ULONG *got) override {
         *got=0;
-        auto request="mesh_read "+offer+" "+std::to_string(index)+" "+std::to_string(offset)+" "+std::to_string(count);
+        auto request=kind+"_read "+offer+" "+std::to_string(index)+" "+std::to_string(offset)+" "+std::to_string(count);
         while(!stopped){
             auto answer=bridge_rpc(request);
             if(answer=="wait"){Sleep(25);continue;}
@@ -19,14 +21,14 @@ struct MeshCopySource final : RdpSource {
                 else if(answer=="error session")error=HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED);
                 else if(answer=="error offer")error=HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
                 else if(answer=="error source")error=HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
-                fprintf(stderr,"rdp_stream stage=mesh_read hr=0x%08lx index=%u offset=%llu requested=%lu received=%zu reply_bytes=%zu\n",(unsigned long)error,index,offset,count,bytes.size(),answer.size());fflush(stderr);
+                fprintf(stderr,"rdp_stream stage=%s_read hr=0x%08lx index=%u offset=%llu requested=%lu received=%zu reply_bytes=%zu\n",kind.c_str(),(unsigned long)error,index,offset,count,bytes.size(),answer.size());fflush(stderr);
                 return error;
             }
             if(stopped)break;memcpy(data,bytes.data(),count);*got=count;return S_OK;
         }
         return HRESULT_FROM_WIN32(ERROR_CANCELLED);
     }
-    void cancel() override {if(!stopped.exchange(true))bridge_rpc("mesh_cancel "+offer);}
+    void cancel() override {if(!stopped.exchange(true))bridge_rpc(kind+"_cancel "+offer);}
 };
 static std::atomic<bool> meshPolling{false};
 static bool meshEnabled=false;
@@ -66,6 +68,9 @@ static bool mesh_encode_paths(HWND window,std::string &encoded) {
     }
     CloseClipboard();return valid;
 }
+// Only a mesh copy's own paste: files copied on a remote Mac (shell-mac-copy.h) are not withdrawn
+// when a mesh session ends.
+static bool mesh_owns_active(){auto source=active?std::dynamic_pointer_cast<MeshCopySource>(active->rdpSource):nullptr;return source&&source->kind=="mesh";}
 static void mesh_apply_state(HWND window,const std::string &reply) {
     std::istringstream input(reply);std::string tag,session,peer,offer,manifest;int host=0;
     bool parsed=bool(input>>tag>>session>>host>>peer>>offer>>manifest)&&tag=="state";
@@ -77,7 +82,7 @@ static void mesh_apply_state(HWND window,const std::string &reply) {
         meshLastState=state;fprintf(stderr,"rdp_stream stage=mesh_state state=%d host=%d hr=%s reply_kind=%s\n",state,host,state==1?"0x80004005":"0x00000000",kind);fflush(stderr);
     }
     if(!live || (!meshSession.empty() && session!=meshSession)){
-        if(!meshSession.empty()&&active&&std::dynamic_pointer_cast<MeshCopySource>(active->rdpSource)){
+        if(!meshSession.empty()&&mesh_owns_active()){
             active->cancel(reply=="none" || parsed?HRESULT_FROM_WIN32(ERROR_CONNECTION_ABORTED):STG_E_READFAULT);
             auto b=active;std::thread([b]{bridge_cancel(b);}).detach();
             if(files&&OleIsCurrentClipboard(files)==S_OK)OleSetClipboard(nullptr);
@@ -102,7 +107,7 @@ static void mesh_apply_state(HWND window,const std::string &reply) {
         }
     }
     if(offer=="-"&&!meshOffer.empty()){
-        if(active&&std::dynamic_pointer_cast<MeshCopySource>(active->rdpSource)){active->cancel(HRESULT_FROM_WIN32(ERROR_INVALID_STATE));if(files&&OleIsCurrentClipboard(files)==S_OK){OleSetClipboard(nullptr);meshSequence=GetClipboardSequenceNumber();}}
+        if(mesh_owns_active()){active->cancel(HRESULT_FROM_WIN32(ERROR_INVALID_STATE));if(files&&OleIsCurrentClipboard(files)==S_OK){OleSetClipboard(nullptr);meshSequence=GetClipboardSequenceNumber();}}
         meshOffer.clear();
     }
     DWORD sequence=GetClipboardSequenceNumber();

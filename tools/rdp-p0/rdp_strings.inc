@@ -30,6 +30,9 @@ RDP_MESSAGE(AllowFiles,
 RDP_MESSAGE(PlayRemoteAudio,
     "Play remote audio on this device", "在此设备播放远程声音", "在此裝置播放遠端音訊", "このデバイスでリモート音声を再生", "이 기기에서 원격 오디오 재생",
     "Remoteton auf diesem Gerät abspielen", "Lire l’audio distant sur cet appareil", "Reproducir audio remoto en este dispositivo", "Riproduci l’audio remoto su questo dispositivo", "Reproduzir áudio remoto neste dispositivo")
+RDP_MESSAGE(SoundMovesHere,
+    "Sound plays only here. That computer stays silent until you disconnect.", "声音只在此设备播放，那台电脑在远程期间不出声，断开后恢复。", "聲音只在此裝置播放，那台電腦在遠端期間不出聲，中斷後恢復。", "音声はこのデバイスだけで再生されます。接続中、相手の PC は無音になります。", "소리는 이 기기에서만 재생됩니다. 연결이 끝날 때까지 상대 컴퓨터는 무음입니다.",
+    "Ton nur auf diesem Gerät. Der andere Computer bleibt bis zum Trennen stumm.", "Le son n’est lu qu’ici. L’autre ordinateur reste muet jusqu’à la déconnexion.", "El sonido solo suena aquí. El otro equipo queda en silencio hasta desconectar.", "L’audio si sente solo qui. L’altro computer resta muto fino alla disconnessione.", "O som toca só aqui. O outro computador fica mudo até desconectar.")
 RDP_MESSAGE(Remember,
     "Remember password on this device", "在此设备记住密码", "在此裝置記住密碼", "このデバイスにパスワードを保存", "이 기기에 비밀번호 저장",
     "Passwort auf diesem Gerät speichern", "Mémoriser le mot de passe sur cet appareil", "Recordar contraseña en este dispositivo", "Ricorda la password su questo dispositivo", "Lembrar senha neste dispositivo")
@@ -78,6 +81,9 @@ RDP_MESSAGE(SavedRejected,
 RDP_MESSAGE(LoginFailed,
     "Sign-in failed. Check your Windows account and password.", "登录失败，请检查 Windows 帐号和密码。", "登入失敗，請檢查 Windows 帳號和密碼。", "ログインできませんでした。Windows アカウントとパスワードを確認してください。", "로그인에 실패했습니다. Windows 계정과 비밀번호를 확인하세요.",
     "Anmeldung fehlgeschlagen. Prüfen Sie Windows-Konto und Passwort.", "Échec de la connexion. Vérifiez le compte Windows et le mot de passe.", "No se pudo iniciar sesión. Comprueba la cuenta de Windows y la contraseña.", "Accesso non riuscito. Controlla l’account Windows e la password.", "Falha no login. Verifique a conta do Windows e a senha.")
+RDP_MESSAGE(MacLoginFailed,
+    "Wrong account or password. Check the Mac account and password.", "账号或密码不对，请检查这台 Mac 的账号和密码。", "帳號或密碼不對，請檢查這台 Mac 的帳號和密碼。", "アカウントまたはパスワードが違います。この Mac のアカウントとパスワードを確認してください。", "계정 또는 비밀번호가 올바르지 않습니다. 이 Mac의 계정과 비밀번호를 확인하세요.",
+    "Konto oder Passwort falsch. Prüfen Sie Konto und Passwort dieses Macs.", "Compte ou mot de passe incorrect. Vérifiez le compte et le mot de passe de ce Mac.", "Cuenta o contraseña incorrectas. Comprueba la cuenta y la contraseña de este Mac.", "Account o password errati. Controlla l’account e la password di questo Mac.", "Conta ou senha incorretas. Verifique a conta e a senha deste Mac.")
 RDP_MESSAGE(PasswordExpired,
     "Change your Windows password before connecting.", "Windows 密码需更新，请先修改密码。", "Windows 密碼須更新，請先變更密碼。", "接続する前に Windows パスワードを変更してください。", "연결하기 전에 Windows 비밀번호를 변경하세요.",
     "Ändern Sie Ihr Windows-Passwort vor dem Verbinden.", "Modifiez le mot de passe Windows avant de vous connecter.", "Cambia la contraseña de Windows antes de conectarte.", "Cambia la password di Windows prima di connetterti.", "Altere a senha do Windows antes de conectar.")
@@ -127,8 +133,8 @@ RDP_MESSAGE(FinderSettings,
     "Remote file menu settings…", "远程文件菜单设置…", "遠端檔案選單設定…", "リモートファイルメニューの設定…", "원격 파일 메뉴 설정…",
     "Einstellungen für das Remotedateimenü…", "Réglages du menu des fichiers distants…", "Ajustes del menú de archivos remotos…", "Impostazioni del menu dei file remoti…", "Configurações do menu de arquivos remotos…")
 RDP_MESSAGE(PasteRemote,
-    "Paste Remote Files", "粘贴远程文件", "貼上遠端檔案", "リモートファイルを貼り付け", "원격 파일 붙여넣기",
-    "Remotedateien einfügen", "Coller les fichiers distants", "Pegar archivos remotos", "Incolla file remoti", "Colar arquivos remotos")
+    "Paste Files", "粘贴文件", "貼上檔案", "ファイルを貼り付け", "파일 붙여넣기",
+    "Dateien einfügen", "Coller les fichiers", "Pegar archivos", "Incolla file", "Colar arquivos")
 RDP_MESSAGE(CopyTitle,
     "Remote file copy", "远程文件复制", "遠端檔案複製", "リモートファイルコピー", "원격 파일 복사",
     "Remote-Dateien kopieren", "Copie de fichiers distants", "Copia de archivos remotos", "Copia di file remoti", "Cópia de arquivos remotos")
@@ -349,3 +355,27 @@ RDP_MESSAGE(SshLoginTimeout,
 RDP_MESSAGE(SshConnectFailed,
     "Could not open the SSH session. Check the device and try again.", "无法打开 SSH 会话。请检查设备后重试。", "無法開啟 SSH 工作階段。請檢查裝置後再試一次。", "SSH セッションを開けませんでした。デバイスを確認してから、もう一度お試しください。", "SSH 세션을 열 수 없습니다. 장치를 확인한 뒤 다시 시도하세요.",
     "Die SSH-Sitzung konnte nicht geöffnet werden. Prüfen Sie das Gerät und versuchen Sie es erneut.", "Impossible d’ouvrir la session SSH. Vérifiez l’appareil, puis réessayez.", "No se pudo abrir la sesión SSH. Comprueba el dispositivo y vuelve a intentarlo.", "Impossibile aprire la sessione SSH. Controlla il dispositivo e riprova.", "Não foi possível abrir a sessão SSH. Verifique o dispositivo e tente novamente.")
+RDP_MESSAGE(OfficeConnect,
+    "Office", "办公连接", "辦公連線", "オフィス接続", "업무용 연결",
+    "Büro", "Bureautique", "Oficina", "Ufficio", "Escritório")
+RDP_MESSAGE(FrameConnect,
+    "High frame rate", "高帧连接", "高幀連線", "高フレーム接続", "고프레임 연결",
+    "Hohe Bildrate", "Haute fluidité", "Alta fluidez", "Alta fluidità", "Alta fluidez")
+RDP_MESSAGE(FrameBusy,
+    "Only one high frame rate session at a time. End the current one, or choose Office.", "高帧连接一次只能远程一台电脑。请先结束当前的高帧远程，或改用办公连接。", "高幀連線一次只能遠端一台電腦。請先結束目前的高幀遠端，或改用辦公連線。", "高フレーム接続は同時に 1 台だけです。現在の接続を終了するか、オフィス接続をお使いください。", "고프레임 연결은 한 번에 한 대만 가능합니다. 현재 연결을 끝내거나 업무용 연결을 사용하세요.",
+    "Hohe Bildrate geht nur mit einem Computer zugleich. Beenden Sie die Sitzung oder wählen Sie Büro.", "Haute fluidité : un seul ordinateur à la fois. Terminez la session ou choisissez Bureautique.", "Alta fluidez: solo un equipo a la vez. Termina la sesión actual o elige Oficina.", "Alta fluidità: un solo computer alla volta. Termina la sessione o scegli Ufficio.", "Alta fluidez: só um computador por vez. Encerre a sessão atual ou escolha Escritório.")
+RDP_MESSAGE(OfficeDisabled,
+    "Remote Desktop is off on the other PC", "对方尚未开启 Windows 远程桌面", "對方尚未開啟 Windows 遠端桌面", "接続先のリモート デスクトップがオフです", "상대 PC의 원격 데스크톱이 꺼져 있습니다",
+    "Remotedesktop ist auf dem Ziel-PC deaktiviert", "Le Bureau à distance est désactivé sur le PC distant", "Escritorio remoto está desactivado en el otro equipo", "Desktop remoto è disattivato sul PC di destinazione", "A Área de Trabalho Remota está desativada no outro PC")
+RDP_MESSAGE(OfficeDisabledHelp,
+    "On the other PC, open Settings → System → Remote Desktop and turn on Remote Desktop. Then try again.", "请在对方电脑的「设置 → 系统 → 远程桌面」中开启远程桌面，然后重试。", "請在對方電腦的「設定 → 系統 → 遠端桌面」中開啟遠端桌面，然後重試。", "接続先の PC で「設定 → システム → リモート デスクトップ」をオンにして、もう一度お試しください。", "상대 PC에서 설정 → 시스템 → 원격 데스크톱을 켠 후 다시 시도하세요.",
+    "Aktivieren Sie auf dem Ziel-PC unter Einstellungen → System → Remotedesktop den Remotedesktop und versuchen Sie es erneut.", "Sur le PC distant, activez le Bureau à distance dans Paramètres → Système → Bureau à distance, puis réessayez.", "En el otro equipo, activa Escritorio remoto en Configuración → Sistema → Escritorio remoto y vuelve a intentarlo.", "Sul PC di destinazione, attiva Desktop remoto in Impostazioni → Sistema → Desktop remoto e riprova.", "No outro PC, ative a Área de Trabalho Remota em Configurações → Sistema → Área de Trabalho Remota e tente novamente.")
+RDP_MESSAGE(OfficeAlternative,
+    "You can also use the high frame rate connection.", "也可以切换到「高帧连接」。", "也可以切換至「高幀連線」。", "高フレームレート接続にも切り替えられます。", "고프레임 연결로 전환할 수도 있습니다.",
+    "Sie können auch die Verbindung mit hoher Bildrate wählen.", "Vous pouvez aussi choisir la connexion à haute fréquence d’images.", "También puedes usar la conexión de alta frecuencia de fotogramas.", "Puoi anche usare la connessione ad alta frequenza di fotogrammi.", "Você também pode usar a conexão com alta taxa de quadros.")
+RDP_MESSAGE(OfficeNote,
+    "Sharp text, little data; needs Remote Desktop on", "文字清晰、省流量；需开启 Windows 远程桌面", "文字清晰、省流量；需開啟 Windows 遠端桌面", "文字が鮮明で省通信。リモート デスクトップを有効に", "선명한 글자, 적은 데이터. 원격 데스크톱 필요",
+    "Scharfer Text; Remotedesktop muss aktiv sein", "Texte net ; activez le Bureau à distance", "Texto nítido; requiere Escritorio remoto", "Testo nitido; richiede Desktop remoto", "Texto nítido; requer Área de Trabalho Remota")
+RDP_MESSAGE(FrameNote,
+    "Smooth video; own protocol, works on Home too", "视频和动画流畅；自研协议，家庭版也能用", "影片和動畫流暢；自研協定，家用版也能用", "動画がなめらか。独自方式で Home でも使えます", "부드러운 영상. 자체 프로토콜, Home도 지원",
+    "Flüssige Videos; eigenes Protokoll, auch Home", "Vidéo fluide ; protocole maison, même Famille", "Vídeo fluido; protocolo propio, también Home", "Video fluidi; protocollo proprio, anche Home", "Vídeo fluido; protocolo próprio, até no Home")

@@ -461,6 +461,8 @@ void calabi_rdp_prompt(void *nativeWindow) {
         NSString *key = env[@"CALABI_RDP_CREDENTIAL_KEY"];
         NSString *service = key.length == 64 ? [@"Calabi/RDP/" stringByAppendingString:key] : nil;
         login.remember.hidden = login.forgetButton.hidden = service == nil;
+        if ([env[@"CALABI_LOGIN_NATIVE"] isEqualToString:@"1"])
+            [login offerNative:[env[@"CALABI_LOGIN_MODE"] isEqualToString:@"native"]];
         NSString *previous = env[@"CALABI_RDP_ACCOUNT_HINT"];
         if (previous.length) {
             login.account.stringValue = previous;
@@ -493,6 +495,21 @@ void calabi_rdp_prompt(void *nativeWindow) {
             }
             BOOL usedSaved = saved.length > 0;
             BOOL remember = service && form.remember.state == NSControlStateValueOn && !usedSaved;
+            if (form.nativeMode) {
+                form.password.stringValue = @"";
+                native_login(form, p, usedSaved ? @"" : p, ^(BOOL ok, BOOL rejected) {
+                    if (ok && remember && p.length && mac_rdp_password(service, port, account, NULL, p) != errSecSuccess)
+                        NSLog(@"Unable to save the RDP password in the user keychain");
+                    if (rejected && usedSaved) {
+                        mac_rdp_password(service, port, account, NULL, nil);
+                        [weakLogin setPasswordHint:RDP_NS(PasswordPlaceholder)];
+                    }
+                    // Signed in: this helper has nothing left to do.
+                    void (^finished)(void) = weakLogin.dismiss;
+                    if (ok && finished) finished();
+                });
+                return;
+            }
             firstLoginRecord = ^{
                 if (remember && p.length && mac_rdp_password(service, port, account, NULL, p) != errSecSuccess)
                     NSLog(@"Unable to save the RDP password in the user keychain");

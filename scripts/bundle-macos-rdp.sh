@@ -49,5 +49,9 @@ chmod 755 "$rdp"
 codesign "${sign[@]}" "$rdp"
 
 bash "$root/tools/rdp-finder-menu/build.sh" "$app/Contents/MacOS/CalabiRemoteFiles.app" "$finder_target" "${APPLE_SIGNING_IDENTITY:--}"
+bash "$root/scripts/bundle-macos-remote-agent.sh" "$app" "${2:-}"
 codesign "${sign[@]}" --preserve-metadata=entitlements "$app"
 bash "$root/scripts/verify-macos-rdp-bundle.sh" "$app" "${archs[@]}"
+require_team=0
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && "$APPLE_SIGNING_IDENTITY" != - ]]; then require_team=1; fi
+CALABI_REQUIRE_TEAM_ID=$require_team bash "$root/scripts/verify-macos-remote-agent.sh" "$app" "${archs[@]}"

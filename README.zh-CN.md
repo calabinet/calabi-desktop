@@ -32,6 +32,7 @@ Calabi Desktop 为 Calabi 守护进程和本地 Web 控制台提供原生桌面�
 - **系统服务与托盘**——将 `calabi` 守护进程安装为 Windows 服务或 macOS LaunchDaemon，关闭桌面窗口后端点与 WireGuard 组网仍持续运行。
 - **端点与私有组网**——在内置控制台中创建和调试面向开发联调的 HTTP/TCP/UDP 端点，并将自己的多台设备连入私有 WireGuard 组网。
 - **原生 Windows RDP 与 Linux SSH/SFTP**——从组网设备的「更多」菜单直接发起远程登录或 SSH 终端（内置 SFTP 文件管理）。自建组网与 calabi.net 均支持（自建 RDP 需设备已入网审批、访问规则放行并具备有效凭据）。
+- **远程控制自己的电脑** — 查看并控制自己的 Mac（macOS 12.3 及以上），或用高帧率连接控制自己的 Windows 电脑，对方电脑前无需有人。两项默认关闭，需在被控电脑上开启。
 - **组网文件传送**——通过「组网 → 文件传送」在设备间传文件，在允许的 RDP 会话中也支持双向复制文件。
 - **独立版本与核心锁定**——桌面版本记录在 `apps/client-desktop/VERSION`，共享 Go 核心通过 `apps/client-desktop/core-source.json` 锁定到 [calabinet/calabi](https://github.com/calabinet/calabi) 的完整公开提交。
 

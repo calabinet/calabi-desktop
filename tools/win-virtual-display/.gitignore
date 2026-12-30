@@ -1,0 +1,10 @@
+build/
+*.dll
+*.exe
+*.pdb
+*.obj
+*.lib
+*.exp
+*.cat
+*.cer
+*.pfx

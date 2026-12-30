@@ -4,6 +4,13 @@
 // the desktop shell over inherited private pipes. Only the shell starts SSH.
 static BOOL ssh_used_saved;
 
+// The Mac dialog also signs in to Windows computers, where the password may be left empty.
+static BOOL login_to_windows(void) {
+    wchar_t value[16];
+    DWORD n=GetEnvironmentVariableW(L"CALABI_LOGIN_TARGET",value,ARRAYSIZE(value));
+    return n && n<ARRAYSIZE(value) && !wcscmp(value,L"windows");
+}
+
 static void ssh_initialize(HWND dlg) {
     ShowWindow(GetDlgItem(dlg,IDC_FILES),SW_HIDE);
     ShowWindow(GetDlgItem(dlg,IDC_AUDIO),SW_HIDE);
@@ -12,9 +19,24 @@ static void ssh_initialize(HWND dlg) {
     SendDlgItemMessageW(dlg,IDC_PASSWORD,EM_SETLIMITTEXT,1000,0);
     // Remove the rows for the RDP-only options.
     shift_login_footer(dlg,-30);
+    if(macLogin){
+        // The Mac login is the same form without the port row: the Mac side
+        // listens on one fixed port. A remembered password is kept the way the other modes keep it.
+        const int hidden[]={IDC_PORT,IDC_PORT_LABEL};
+        for(unsigned i=0;i<ARRAYSIZE(hidden);i++)ShowWindow(GetDlgItem(dlg,hidden[i]),SW_HIDE);
+        // The files and sound options keep their rows, right under
+        // the card, ticked and unticked by default as in the RDP form. Only the port row's 20 units go.
+        ShowWindow(GetDlgItem(dlg,IDC_FILES),SW_SHOWNA);
+        ShowWindow(GetDlgItem(dlg,IDC_AUDIO),SW_SHOWNA);
+        shift_login_footer(dlg,10);
+        HWND hint=GetDlgItem(dlg,IDC_HINT);
+        RECT r;GetWindowRect(hint,&r);MapWindowPoints(NULL,dlg,(POINT*)&r,2);
+        RECT top={0,104,0,0};MapDialogRect(dlg,&top);
+        SetWindowPos(hint,NULL,r.left,top.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    }
 }
 
-enum {SSH_DONE,SSH_AUTH,SSH_KEY_CHANGED,SSH_KEY_REJECTED,SSH_READ_FAILED,SSH_INVALID,SSH_TIMEOUT,SSH_FAILED};
+enum {SSH_DONE,SSH_AUTH,SSH_KEY_CHANGED,SSH_KEY_REJECTED,SSH_READ_FAILED,SSH_INVALID,SSH_TIMEOUT,SSH_BUSY,SSH_FAILED};
 
 static DWORD WINAPI ssh_read_result(void *argument) {
     HWND dlg=argument;
@@ -29,6 +51,7 @@ static DWORD WINAPI ssh_read_result(void *argument) {
         else if(!strcmp(reply,"read-failed"))result=SSH_READ_FAILED;
         else if(!strcmp(reply,"invalid"))result=SSH_INVALID;
         else if(!strcmp(reply,"timeout"))result=SSH_TIMEOUT;
+        else if(!strcmp(reply,"busy"))result=SSH_BUSY;
     }
     PostMessageW(dlg,MSG_SSH_RESULT,result,0);
     return 0;
@@ -36,9 +59,9 @@ static DWORD WINAPI ssh_read_result(void *argument) {
 
 static void ssh_result(HWND dlg,unsigned result) {
     if(result==SSH_DONE){cancel_login();return;}
-    RdpMessage hint=Rdp_SshConnectFailed;
+    RdpMessage hint=macLogin?Rdp_ConnectFailed:Rdp_SshConnectFailed;
     switch(result){
-    case SSH_AUTH: hint=ssh_used_saved?Rdp_SavedRejected:Rdp_SshAuthFailed;break;
+    case SSH_AUTH: hint=ssh_used_saved?Rdp_SavedRejected:macLogin?(login_to_windows()?Rdp_LoginFailed:Rdp_MacLoginFailed):Rdp_SshAuthFailed;break;
     case SSH_KEY_CHANGED: hint=Rdp_SshHostKeyChanged;break;
     case SSH_KEY_REJECTED: hint=Rdp_SshHostKeyRejected;break;
     case SSH_READ_FAILED: hint=Rdp_ReadFailed;break;
@@ -66,6 +89,7 @@ static void ssh_submit(HWND dlg) {
         ssh_result(dlg,SSH_INVALID);return;
     }
     GetDlgItemTextW(dlg,IDC_PASSWORD,secret,ARRAYSIZE(secret));
+    if(macLogin && !login_to_windows() && !secret[0] && !login_has_saved_password(dlg,account)){SetFocus(GetDlgItem(dlg,IDC_PASSWORD));return;}
     BOOL ok=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,account,-1,user,sizeof(user),NULL,NULL)>0 &&
         WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,secret,-1,utf8,sizeof(utf8),NULL,NULL)>0;
     SecureZeroMemory(secret,sizeof(secret));
@@ -83,6 +107,8 @@ static void ssh_submit(HWND dlg) {
     fprintf(stdout," %u %u %u ",port,(unsigned)remember,(unsigned)ssh_used_saved);
     ssh_hex(utf8);
     SecureZeroMemory(utf8,sizeof(utf8));
+    if(macLogin && IsDlgButtonChecked(dlg,IDC_AUDIO)==BST_CHECKED)fputs(" audio=1",stdout);
+    if(macLogin && IsDlgButtonChecked(dlg,IDC_FILES)==BST_CHECKED)fputs(" files=1",stdout);
     fputc('\n',stdout);
     if(fflush(stdout)){ssh_result(dlg,SSH_FAILED);return;}
     HANDLE worker=CreateThread(NULL,0,ssh_read_result,dlg,0,NULL);

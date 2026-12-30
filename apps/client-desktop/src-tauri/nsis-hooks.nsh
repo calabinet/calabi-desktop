@@ -37,6 +37,14 @@ AllowSkipFiles off
 !ifndef CALABI_UNLOCK_TRIES
   !define CALABI_UNLOCK_TRIES 60 ; x 500ms = 30s
 !endif
+!ifndef CALABI_ICM_ROOT
+  !define CALABI_ICM_ROOT HKLM
+!endif
+!ifndef CALABI_ICM_KEY
+  !define CALABI_ICM_KEY "SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM"
+!endif
+; "1" once this run changed the setting below, which takes a restart.
+Var CalabiGammaChanged
 !define CALABI_CLOSE_DESKTOP_SCRIPT "${__FILEDIR__}\close-desktop.ps1"
 
 ; Enrollment/removal uses the same embedded implementation as runtime toggles.
@@ -67,6 +75,92 @@ AllowSkipFiles off
     Abort
   ${EndIf}
   Delete "$INSTDIR\file-agent-startup-error.log"
+!macroend
+
+; The isolated desktop build defines CALABI_VDD_DIR only after validation.
+; Embed a separate copy of the native helper into the uninstaller so removal
+; still works when the installed directory is damaged or the source is gone.
+!macro CALABI_TEST_VDD_RUN ACTION
+  nsExec::ExecToStack '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\test-driver-setup.ps1" -Action ${ACTION} -Fingerprint ${CALABI_TEST_VDD_SHA256}'
+  Pop $R0
+  Pop $R1
+  DetailPrint "Calabi IDD ${ACTION}: $R0 $R1"
+!macroend
+
+!macro CALABI_VDD ACTION
+  !ifdef CALABI_VDD_DIR
+    InitPluginsDir
+    ClearErrors
+    File /oname=$PLUGINSDIR\calabi-vdd-ctl.exe "${CALABI_VDD_DIR}\calabi-vdd-ctl.exe"
+    !ifdef CALABI_TEST_VDD_SHA256
+      File /oname=$PLUGINSDIR\test-driver-setup.ps1 "${CALABI_VDD_DIR}\test-driver-setup.ps1"
+    !endif
+    !if "${ACTION}" == "install"
+      DetailPrint "$(calabiVddInstall)"
+      File /oname=$PLUGINSDIR\CalabiVirtualDisplay.inf "${CALABI_VDD_DIR}\CalabiVirtualDisplay.inf"
+      File /oname=$PLUGINSDIR\CalabiVirtualDisplay.cat "${CALABI_VDD_DIR}\CalabiVirtualDisplay.cat"
+      File /oname=$PLUGINSDIR\CalabiVirtualDisplay.dll "${CALABI_VDD_DIR}\CalabiVirtualDisplay.dll"
+      !ifdef CALABI_TEST_VDD_SHA256
+        File /oname=$PLUGINSDIR\CalabiLocalTest.cer "${CALABI_VDD_DIR}\CalabiLocalTest.cer"
+        !insertmacro CALABI_TEST_VDD_RUN Try
+        ${If} $R0 == 10
+          StrCpy $R2 "${CALABI_TEST_VDD_SHA256}"
+          MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION "$(calabiVddConsent)" /SD IDNO IDNO calabi_skip_test_trust
+          !insertmacro CALABI_TEST_VDD_RUN Approved
+          calabi_skip_test_trust:
+        ${EndIf}
+        ${If} $R0 != 0
+        ${AndIf} $R0 != 3010
+          CreateDirectory "$INSTDIR"
+          FileOpen $R2 "$INSTDIR\vdd-disabled.log" w
+          FileWrite $R2 "Test IDD unavailable: $R0 $R1$\r$\n"
+          FileClose $R2
+          ${If} $R0 != 10
+            MessageBox MB_OK|MB_ICONEXCLAMATION "$(calabiVddFallback)" /SD IDOK
+          ${EndIf}
+          StrCpy $R0 0
+        ${Else}
+          Delete "$INSTDIR\vdd-disabled.log"
+        ${EndIf}
+      !else
+        nsExec::ExecToStack '"$PLUGINSDIR\calabi-vdd-ctl.exe" install "$PLUGINSDIR\CalabiVirtualDisplay.inf"'
+        Pop $R0
+        Pop $R1
+        ${If} $R0 == 0
+        ${OrIf} $R0 == 3010
+          Delete "$INSTDIR\vdd-disabled.log"
+        ${EndIf}
+      !endif
+    !else
+      !ifdef CALABI_TEST_VDD_SHA256
+        !insertmacro CALABI_TEST_VDD_RUN Remove
+      !else
+        nsExec::ExecToStack '"$PLUGINSDIR\calabi-vdd-ctl.exe" uninstall'
+        Pop $R0
+        Pop $R1
+      !endif
+      ${If} $R0 == 0
+        Delete "$INSTDIR\vdd-disabled.log"
+      ${EndIf}
+    !endif
+    DetailPrint "CalabiVirtualDisplay ${ACTION}: $R0 $R1"
+    ${If} $R0 == 3010
+      SetRebootFlag true
+    ${ElseIf} $R0 != 0
+      CreateDirectory "$INSTDIR"
+      FileOpen $R2 "$INSTDIR\vdd-install-error.log" w
+      FileWrite $R2 "${ACTION}: $R0 $R1$\r$\n"
+      FileClose $R2
+      !ifndef CALABI_NSIS_HOOK_FIXTURE
+        nsExec::ExecToLog 'sc.exe start ${CALABI_SVC_NAME}'
+        Pop $R0
+      !endif
+      MessageBox MB_OK|MB_ICONSTOP "$(calabiVddFailed)" /SD IDOK
+      SetErrorLevel 8
+      Abort
+    ${EndIf}
+    Delete "$INSTDIR\vdd-install-error.log"
+  !endif
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
@@ -201,11 +295,58 @@ AllowSkipFiles off
     Delete "$INSTDIR\upgrade-file-error.log"
   ${EndIf}
 
+  ; Lets remote privacy black the physical screens through the gamma ramp, with
+  ; or without the virtual display. Windows reads it at boot; until then only a
+  ; black window covers them, which menus and consent prompts show through.
+  ; Left alone when already set: the daemon tells from the key's time whether Windows has
+  ; started since (GammaRestartPending), and a rewrite would ask for another restart.
+  StrCpy $CalabiGammaChanged ""
+  SetRegView 64
+  ReadRegDWORD $R0 ${CALABI_ICM_ROOT} "${CALABI_ICM_KEY}" "GdiIcmGammaRange"
+  ${If} $R0 != 256
+    WriteRegDWORD ${CALABI_ICM_ROOT} "${CALABI_ICM_KEY}" "GdiIcmGammaRange" 256
+    StrCpy $CalabiGammaChanged "1"
+  ${EndIf}
+  SetRegView lastused
+
+  !ifndef CALABI_TEST_VDD_SHA256
+    !insertmacro CALABI_VDD install
+  !endif
   Pop $R4
   Pop $R3
   Pop $R2
   Pop $R1
   Pop $R0
+!macroend
+
+; Only a computer that already accepts high frame rate control needs the restart now. Others are
+; told in the settings, when they turn it on. The file is what the daemon's settings store writes.
+!macro CALABI_RESTART_NOTE
+  ${If} $CalabiGammaChanged == "1"
+    ReadEnvStr $R0 "ProgramData"
+    ClearErrors
+    FileOpen $R1 "$R0\Calabi\win-remote.json" r
+    ${IfNot} ${Errors}
+      ${Do}
+        ClearErrors
+        FileRead $R1 $R2
+        ${If} ${Errors}
+          ${ExitDo}
+        ${EndIf}
+        StrCpy $R2 $R2 17
+        ${If} $R2 == '  "enabled": true'
+          DetailPrint "$(calabiRestartForPrivacy)"
+          !ifdef CALABI_NSIS_HOOK_FIXTURE
+            FileOpen $R0 "$INSTDIR\restart-note.txt" w
+            FileClose $R0
+          !endif
+          MessageBox MB_OK|MB_ICONINFORMATION "$(calabiRestartForPrivacy)" /SD IDOK
+          ${ExitDo}
+        ${EndIf}
+      ${Loop}
+      FileClose $R1
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 ; POSTINSTALL registers the service and starts it -- and says so when it could
@@ -286,6 +427,9 @@ AllowSkipFiles off
   ; Migrate older installs only after the embedded enrollment succeeded.
   Delete "$INSTDIR\file-firewall.ps1"
 
+  !ifdef CALABI_TEST_VDD_SHA256
+    !insertmacro CALABI_VDD install
+  !endif
   nsExec::ExecToStack '"$INSTDIR\calabi.exe" daemon start'
   Pop $R0
   Pop $R1
@@ -301,13 +445,33 @@ AllowSkipFiles off
   ${EndIf}
 
   !insertmacro CALABI_FILE_AGENT_STARTUP Register
+  !insertmacro CALABI_RESTART_NOTE
 
   Pop $R2
   Pop $R1
   Pop $R0
 !macroend
 
+!macro CALABI_VDD_PREUNINSTALL
+  !ifdef CALABI_VDD_DIR
+    ${If} $UpdateMode <> 1
+      Push $R0
+      Push $R1
+      Push $R2
+      !ifndef CALABI_NSIS_HOOK_FIXTURE
+        nsExec::ExecToLog '"$INSTDIR\calabi.exe" daemon stop'
+        Pop $R0
+      !endif
+      !insertmacro CALABI_VDD uninstall
+      Pop $R2
+      Pop $R1
+      Pop $R0
+    ${EndIf}
+  !endif
+!macroend
+
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro CALABI_VDD_PREUNINSTALL
   !ifndef CALABI_NSIS_HOOK_FIXTURE
     DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\Calabi.RemotePaste"
     DeleteRegKey HKCU "Software\Classes\DesktopBackground\Shell\Calabi.RemotePaste"

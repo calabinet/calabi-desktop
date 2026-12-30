@@ -62,6 +62,7 @@ const server = http.createServer((req, res) => {
             const r=args.request;
             if(r.op==='rdp_input'){window.inputs.push(r);return;}
             if(r.op==='select')window.activeSession=r.id;
+            if(r.op==='rdp_stats')return {width:1920,height:1080,frames:5,received_bytes:9,connected_ms:1000,sample_ms:1000,graphics_mode:3,codecs_seen:0,has_helper_stats:true,native_rdp:${native}};
             return {active:window.activeSession,nativeRdp:${native},fullscreen:false,sessions:[{id:'first',name:'First',protocol:'rdp'},{id:'second',name:'Second',protocol:'rdp'}]};
           }
           if(command==='remote_frame'){
@@ -111,7 +112,7 @@ const server = http.createServer((req, res) => {
       await call('Input.dispatchMouseEvent', { type: 'mousePressed', button: 'left', clickCount: 1, ...center });
       await call('Input.dispatchMouseEvent', { type: 'mouseReleased', button: 'left', clickCount: 1, ...center });
       assert.equal(await evaluate("document.activeElement?.matches('canvas[data-remote-keyboard]')"), true, platform + ': clicking restores canvas focus');
-      await evaluate(`document.querySelector('.remote-edge').click();document.querySelectorAll('.remote-card')[1].click();`);
+      await evaluate(`document.querySelectorAll('.hub-avatar')[1].click();`);
       await sleep(150);
       assert.equal(await evaluate("document.activeElement?.closest('.remote-session')?.hidden"), false, platform + ': selected session retains focus');
       await evaluate(`window.inputs=[];key('KeyB',true);key('KeyB',false);`);
@@ -139,11 +140,47 @@ const server = http.createServer((req, res) => {
         assert.deepEqual(await evaluate('window.inputs.map(x=>[x.kind,x.a])'),
           [[10,0x36],[11,0x36],[10,0x1d],[2,0x15],[11,0x1d],[10,0x36],[11,0x36]],
           'Mac Command+Shift+Z sends Ctrl+Y and restores the physical Shift');
-        const outside = await evaluate(`document.querySelector('.remote-edge').focus();window.inputs=[];
+        const outside = await evaluate(`document.querySelector('.hub-avatar').focus();window.inputs=[];
           key('KeyZ',true,{metaKey:true});`);
         assert.equal(outside, true, 'Command+Z remains available outside the RDP canvas');
         assert.deepEqual(await evaluate('window.inputs.filter(x=>x.kind!==0)'), [], 'No shortcut is sent outside the RDP canvas');
       }
+      // The hub's input panel sends whole shortcuts to the session in front and gives the keyboard back to it.
+      const openPanel = async index => {
+        await evaluate(`document.querySelector('.hub-panel') || document.querySelectorAll('.hub-rail .hub-tool')[${index}].click();`);
+        await sleep(60);
+      };
+      await openPanel(1);
+      if (process.env.SHOTS) fs.writeFileSync(path.join(process.env.SHOTS, `input-${platform}.png`), Buffer.from((await call('Page.captureScreenshot')).data, 'base64'));
+      const shortcuts = [[[0x1d,0],[0x38,0],[0x53,1]], [[0x5b,1]], [[0x1d,0],[0x2a,0],[0x01,0]], [[0x5b,1],[0x26,0]]];
+      assert.equal(await evaluate("document.querySelectorAll('.hub-panel .hub-chips button').length"), shortcuts.length);
+      for (const [index, keys] of shortcuts.entries()) {
+        await evaluate(`window.inputs=[];document.querySelectorAll('.hub-panel .hub-chips button')[${index}].click();`);
+        await sleep(60);
+        assert.deepEqual(await evaluate("window.inputs.filter(x=>x.kind!==0).map(x=>[x.id,x.kind,x.a,x.b])"),
+          [...keys.map(([a, b]) => ['second', 10, a, b]), ...[...keys].reverse().map(([a, b]) => ['second', 11, a, b])], platform + ': system shortcut ' + index);
+        assert.equal(await evaluate("document.activeElement?.closest('.remote-session')?.hidden"), false, platform + ': the desktop has the keyboard again');
+      }
+      const toggles = await evaluate("document.querySelectorAll('.hub-panel [role=switch]').length");
+      assert.equal(toggles, platform === 'MacIntel' ? 1 : 0, platform + ': Command switch only on a Mac');
+      if (toggles) {
+        const pressed = async () => {
+          await evaluate(`document.querySelector('.remote-session:not([hidden]) canvas').focus();window.inputs=[];
+            key('MetaLeft',true,{metaKey:true});key('KeyC',true,{metaKey:true});key('MetaLeft',false);`);
+          await sleep(60);
+          return evaluate('window.inputs.filter(x=>x.kind!==0).map(x=>[x.kind,x.a,x.b])');
+        };
+        await evaluate("document.querySelector('.hub-panel [role=switch]').click()"); await sleep(60);
+        assert.equal(await evaluate("document.querySelector('.hub-panel [role=switch]').checked"), false);
+        assert.deepEqual(await pressed(), [[10,0x5b,1],[2,0x2e,0],[11,0x5b,1]], 'off: Command is the Windows key and nothing stays held');
+        await evaluate("document.querySelector('.hub-panel [role=switch]').click()"); await sleep(60);
+        assert.deepEqual(await pressed(), [[10,0x1d,0],[2,0x2e,0],[11,0x1d,0]], 'on: Command is Ctrl');
+      }
+      await evaluate("document.querySelectorAll('.hub-rail .hub-tool')[1].click()"); await sleep(60);
+      await openPanel(3);
+      if (process.env.SHOTS) fs.writeFileSync(path.join(process.env.SHOTS, `logs-${platform}.png`), Buffer.from((await call('Page.captureScreenshot')).data, 'base64'));
+      const logs = await evaluate("document.querySelector('.hub-panel-logs')?.innerText || ''");
+      for (const part of ['proto=rdp graphics=avc444', 'desktop size=1920x1080', 'send system_action action=lock']) assert.ok(logs.includes(part), platform + ': log has ' + part + ' in ' + logs);
       assert.equal(await evaluate('window.inputs.some(x=>x.kind===1)'), false, platform + ': no locally composed Unicode text');
       results.push({ platform, native, physicalIme: true, release: true, clickFocus: true, sessionSelection: true });
       await call('Page.removeScriptToEvaluateOnNewDocument', { identifier });

@@ -1,0 +1,112 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>WebCodecs H.264 check</title>
+<!--
+  Decodes a stream recorded by the manual controller test (CALABI_RC_RECORD, see
+  apps/client/internal/macremote/session/remote_controller_test.go) and reports whether this web
+  view can decode it, how long the first picture takes and how fast it decodes.
+  Serve this folder next to the recording as stream.bin (e.g. `python -m http.server`) and open it;
+  the result is shown on the page and in window.__result.
+-->
+<style>body{font:14px system-ui;margin:16px}canvas{max-width:100%;border:1px solid #888}pre{white-space:pre-wrap}</style>
+<h3>WebCodecs H.264 check</h3>
+<canvas id="c" width="320" height="180"></canvas>
+<pre id="out">running…</pre>
+<script>
+const out = document.getElementById("out");
+const show = (o) => { window.__result = o; out.textContent = JSON.stringify(o, null, 2); };
+
+function nals(b) { // Annex B access unit -> NAL units
+  const res = []; let i = 0, start = -1;
+  const n = b.length;
+  while (i + 3 <= n) {
+    if (b[i] === 0 && b[i + 1] === 0 && (b[i + 2] === 1 || (b[i + 2] === 0 && i + 4 <= n && b[i + 3] === 1))) {
+      const sc = b[i + 2] === 1 ? 3 : 4;
+      if (start >= 0) res.push(b.subarray(start, i));
+      start = i + sc; i += sc;
+    } else i++;
+  }
+  if (start >= 0) res.push(b.subarray(start));
+  return res;
+}
+function avcC(sps, pps) {
+  const len = 6 + 2 + sps.length + 1 + 2 + pps.length;
+  const o = new Uint8Array(len); let p = 0;
+  o[p++] = 1; o[p++] = sps[1]; o[p++] = sps[2]; o[p++] = sps[3]; o[p++] = 0xff; o[p++] = 0xe1;
+  o[p++] = sps.length >> 8; o[p++] = sps.length & 255; o.set(sps, p); p += sps.length;
+  o[p++] = 1; o[p++] = pps.length >> 8; o[p++] = pps.length & 255; o.set(pps, p);
+  return o;
+}
+function toAvcc(units) { // length-prefixed, parameter sets dropped (they live in the description)
+  const keep = units.filter(u => { const t = u[0] & 31; return t !== 7 && t !== 8 && t !== 9; });
+  let size = 0; for (const u of keep) size += 4 + u.length;
+  const o = new Uint8Array(size); let p = 0;
+  for (const u of keep) { o[p++] = u.length >>> 24; o[p++] = u.length >>> 16 & 255; o[p++] = u.length >>> 8 & 255; o[p++] = u.length & 255; o.set(u, p); p += u.length; }
+  return o;
+}
+
+(async () => {
+  const r = { userAgent: navigator.userAgent, hasVideoDecoder: typeof VideoDecoder !== "undefined" };
+  if (!r.hasVideoDecoder) return show({ ...r, error: "VideoDecoder is not available" });
+  let buf;
+  try { buf = new Uint8Array(await (await fetch("stream.bin")).arrayBuffer()); } catch (e) { return show({ ...r, error: "stream.bin: " + e }); }
+  const dv = new DataView(buf.buffer);
+  const frames = []; let off = 0;
+  while (off + 13 <= buf.length) {
+    const len = dv.getUint32(off), key = buf[off + 4] === 1;
+    const pts = Number(dv.getBigUint64(off + 5));
+    frames.push({ key, pts, data: buf.subarray(off + 13, off + 13 + len) });
+    off += 13 + len;
+  }
+  r.frames = frames.length; r.keyFrames = frames.filter(f => f.key).length; r.bytes = buf.length;
+  const first = frames.find(f => f.key);
+  if (!first) return show({ ...r, error: "no key frame in the recording" });
+  const u = nals(first.data);
+  const sps = u.find(x => (x[0] & 31) === 7), pps = u.find(x => (x[0] & 31) === 8);
+  if (!sps || !pps) return show({ ...r, error: "the first key frame carries no parameter sets" });
+  const hex = (n) => n.toString(16).padStart(2, "0");
+  const codec = "avc1." + hex(sps[1]) + hex(sps[2]) + hex(sps[3]);
+  const config = { codec, description: avcC(sps, pps), optimizeForLatency: true };
+  r.codec = codec;
+  const support = await VideoDecoder.isConfigSupported(config).catch(e => ({ supported: false, error: String(e) }));
+  r.supported = support.supported;
+  if (!support.supported) return show({ ...r, error: "configuration not supported" });
+
+  const sentAt = new Map(); const lat = []; let outputs = 0, firstOut = 0, width = 0, height = 0, last;
+  const t0 = performance.now();
+  const dec = new VideoDecoder({
+    output: (f) => {
+      const now = performance.now();
+      const s = sentAt.get(f.timestamp); if (s !== undefined) lat.push(now - s);
+      if (!firstOut) firstOut = now - t0;
+      outputs++; width = f.displayWidth; height = f.displayHeight;
+      last?.close(); last = f;
+    },
+    error: (e) => { r.decoderError = String(e); },
+  });
+  dec.configure(config);
+  for (const f of frames) {
+    const ts = f.pts;
+    sentAt.set(ts, performance.now());
+    dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: ts, data: toAvcc(nals(f.data)) }));
+    if (dec.decodeQueueSize > 8) await new Promise(res => setTimeout(res, 0));
+  }
+  await dec.flush();
+  const total = performance.now() - t0;
+  lat.sort((a, b) => a - b);
+  r.decoded = outputs; r.width = width; r.height = height;
+  r.firstPictureMs = Math.round(firstOut);
+  r.totalMs = Math.round(total);
+  r.decodeFps = Math.round(outputs / (total / 1000));
+  r.latencyMs = { median: Math.round(lat[lat.length >> 1] || 0), p95: Math.round(lat[Math.floor(lat.length * 0.95)] || 0) };
+  if (last) {
+    const c = document.getElementById("c"); c.width = width; c.height = height;
+    const ctx = c.getContext("2d"); ctx.drawImage(last, 0, 0);
+    const px = ctx.getImageData(0, 0, width, height).data; let sum = 0, n = 0;
+    for (let i = 0; i < px.length; i += 4 * 97) { sum += px[i] + px[i + 1] + px[i + 2]; n += 3; }
+    r.lastPictureMeanBrightness = Math.round(sum / n);
+    last.close();
+  }
+  show(r);
+})();
+</script>

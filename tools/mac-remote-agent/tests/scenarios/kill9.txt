@@ -1,0 +1,5 @@
+expect hello
+send arm
+expect armed 5
+pinging 2
+kill9

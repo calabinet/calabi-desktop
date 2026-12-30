@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  On-demand LaunchAgent for the remote-control capture process.
+  Like the guard it never starts by itself: the daemon kickstarts it only after the guard
+  reports that the screen is covered. Installed by the pkg.
+-->
+<plist version="1.0"><dict>
+  <key>Label</key><string>net.calabi.remote-capture</string>
+  <key>ProgramArguments</key><array>
+    <string>/Applications/Calabi.app/Contents/MacOS/CalabiRemoteAgent.app/Contents/MacOS/calabi-capture</string>
+    <string>--socket</string><string>/var/run/calabi/capture.sock</string>
+  </array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ThrottleInterval</key><integer>1</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <!-- What the agent reports while it runs; it never writes what is typed. -->
+  <key>StandardErrorPath</key><string>/tmp/calabi-capture.log</string>
+</dict></plist>

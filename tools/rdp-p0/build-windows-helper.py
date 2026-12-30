@@ -20,12 +20,37 @@ DEPS = {
 HERE = Path(__file__).resolve().parent
 
 
+def cache_dir():
+    """Every download is pinned by SHA-256, so it is kept between builds (CALABI_DOWNLOAD_CACHE overrides;
+    the default is the machine's download folder)."""
+    path = Path(os.environ.get("CALABI_DOWNLOAD_CACHE") or "D:/tools/downloads/calabi-build")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def unpack(work, name, url, digest, prefix):
     archive = work / name
-    if not archive.exists():
-        subprocess.run(["curl.exe", "-fLsS", "--retry", "2", "--max-time", "120",
-                        url, "-o", str(archive)], check=True)
-    if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+    cached = cache_dir() / name
+    if not (cached.exists() and sha256(cached) == digest):
+        cached.unlink(missing_ok=True)
+        part = cached.with_name(cached.name + ".part")  # kept across attempts: curl resumes it
+        for attempt in range(6):
+            result = subprocess.run(["curl.exe", "-fLsS", "-C", "-", "--retry", "2", "--max-time", "120",
+                                     url, "-o", str(part)])
+            if result.returncode == 0:
+                break
+        else:
+            raise subprocess.CalledProcessError(result.returncode, "curl.exe " + url)
+        if sha256(part) != digest:
+            part.unlink(missing_ok=True)
+            raise ValueError(f"SHA-256 mismatch: {name}")
+        part.replace(cached)
+    shutil.copyfile(cached, archive)
+    if sha256(archive) != digest:
         raise ValueError(f"SHA-256 mismatch: {archive}")
     with tarfile.open(archive) as src:
         src.extractall(work, members=[m for m in src if m.name.startswith(prefix)], filter="data")
@@ -221,6 +246,13 @@ def build(work, out):
         subprocess.run([mesh_test],check=True,env=env,cwd=out,timeout=20)
     finally:
         mesh_test.unlink(missing_ok=True)
+    mac_test = work/"mac-copy-test.exe"
+    subprocess.run(["g++", "-std=c++17", "-O2", "-static", HERE/"shell_mac_copy_test.cpp",
+                    "-o", mac_test, "-lole32", "-lshell32", "-lshlwapi", "-ladvapi32", "-luuid", "-luser32", "-lgdi32"],check=True)
+    try:
+        subprocess.run([mac_test],check=True,env=env,cwd=out,timeout=20)
+    finally:
+        mac_test.unlink(missing_ok=True)
     for report_port in (False, True):
         pin_env = {key: value for key, value in env.items() if key != "CALABI_RDP_REPORT_PORT"}
         if report_port:

@@ -58,3 +58,9 @@ LangString calabiRemovingService ${LANG_SIMPCHINESE} "正在移除 Calabi 后台
 !endif
 
 LangString calabiFileAgentSetupFailed ${LANG_SIMPCHINESE} "无法配置 Calabi 文件代理的登录任务。$\r$\n$\r$\n技术详情：$R1"
+LangString calabiVddInstall ${LANG_SIMPCHINESE} "正在安装 Calabi 虚拟显示驱动…"
+LangString calabiVddRemove ${LANG_SIMPCHINESE} "正在移除 Calabi 虚拟显示驱动…"
+LangString calabiVddFailed ${LANG_SIMPCHINESE} "虚拟显示驱动操作失败。请结束远控会话并检查驱动签名是否受系统信任。$\r$\n$R1"
+LangString calabiVddConsent ${LANG_SIMPCHINESE} "虚拟显示驱动仅供测试机使用。是否为这台电脑的所有用户信任 Calabi Local Test Driver？证书将加入本机「受信任的根证书颁发机构」和「受信任的发布者」，使用该证书签署的其他代码也可能获得信任。$\r$\n$\r$\nSHA-256 指纹：$R2$\r$\n$\r$\n选「否」将继续安装无驱动远控。不会修改系统启动设置。"
+LangString calabiVddFallback ${LANG_SIMPCHINESE} "测试驱动不可用，将继续安装无驱动远控。虚拟屏和物理断屏功能不可用，详情见安装目录下的 vdd-disabled.log。$\r$\n$\r$\n$R1"
+LangString calabiRestartForPrivacy ${LANG_SIMPCHINESE} "Calabi 已安装完成。$\r$\n$\r$\n这台电脑已允许高帧远程控制。请在方便时重启电脑：重启前，远程时的隐私屏遮不住开始菜单、右键菜单和鼠标等内容。"

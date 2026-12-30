@@ -46,6 +46,9 @@ const DAEMON_SIG: &str = env!("CALABI_DAEMON_SIG");
 // discovery scan below covers the (rare) case it lands one above what we picked.
 const PORT_START: u16 = 7400;
 const PORT_SCAN: u16 = 20;
+const ATTACH_RETRY_ATTEMPTS: usize = 30;
+const ATTACH_RETRY_INTERVAL: Duration = Duration::from_millis(500);
+const HEALTHZ_TIMEOUT: Duration = Duration::from_millis(1500);
 
 // Release shells are attach-only: the daemon is delivered by the
 // installer and we attach to the machine-wide system service. Only DEBUG dev
@@ -149,6 +152,26 @@ impl Supervisor {
         self.attached.lock().unwrap().is_some()
     }
 
+    /// Try once to attach to an already-running machine-wide system service on
+    /// PORT_START. Safe to call repeatedly: only matches /healthz with
+    /// service_mode=="system", so it never latches onto a foreign or dev daemon.
+    pub async fn try_attach_system_service(&self) -> bool {
+        if self.attached.lock().unwrap().is_some() {
+            return true;
+        }
+        if self.child.lock().unwrap().is_some() {
+            return false;
+        }
+        if let Some(port) = discover_system_service().await {
+            info!("attaching to system service on 127.0.0.1:{port} (not spawning our own)");
+            *self.attached.lock().unwrap() = Some(port);
+            *self.start_port.lock().unwrap() = port;
+            *self.bound_port.lock().unwrap() = Some(port);
+            return true;
+        }
+        false
+    }
+
     /// Spawn OUR daemon if we aren't already managing one. Idempotent. We never
     /// probe-and-attach to a foreign :7400 here — that's exactly what made the
     /// window show a stale service's UI. We always run the bundled binary.
@@ -168,23 +191,22 @@ impl Supervisor {
         // /healthz service_mode=="system", so a foreign or dev/user daemon on :7400
         // is NOT trusted — we fall through and spawn our own (what dev builds and
         // older installers do, unchanged).
-        if let Some(port) = discover_system_service().await {
-            info!("attaching to system service on 127.0.0.1:{port} (not spawning our own)");
-            *self.attached.lock().unwrap() = Some(port);
-            *self.start_port.lock().unwrap() = port;
-            *self.bound_port.lock().unwrap() = Some(port);
+        if self.try_attach_system_service().await {
             return Ok(());
         }
-        // No system service found. A release shell is ATTACH-ONLY — the installer
-        // is the sole daemon delivery (spawn + embedded removed), so there's
-        // nothing for us to start if the service isn't running. DEBUG builds still
-        // spawn a dev daemon for ergonomics.
-        // Release is attach-only; only DEBUG builds spawn a dev daemon. The const
-        // (vs a #[cfg]) keeps the spawn code compiled — no dead-code churn — but
-        // off at runtime in release.
+        // No system service found yet. DEBUG builds spawn a dev daemon for
+        // ergonomics. Release shells are ATTACH-ONLY — the installer is the sole
+        // daemon delivery — so wait for the system service to finish booting
+        // (e.g. right after .pkg install or on a slow VM) before giving up.
         if ALLOW_DEV_SPAWN {
             if let Some(bin) = self.bin.clone() {
                 return self.spawn_dev_daemon(&bin);
+            }
+        }
+        for _ in 0..ATTACH_RETRY_ATTEMPTS {
+            tokio::time::sleep(ATTACH_RETRY_INTERVAL).await;
+            if self.try_attach_system_service().await {
+                return Ok(());
             }
         }
         Err(
@@ -325,6 +347,14 @@ impl Supervisor {
         // not-running rather than scanning (which would hit a foreign :7400).
         let start = *self.start_port.lock().unwrap();
         if start == 0 {
+            if !ALLOW_DEV_SPAWN && self.try_attach_system_service().await {
+                let bound = *self.bound_port.lock().unwrap();
+                if let Some(p) = bound {
+                    let mut st = probe_healthz(p).await;
+                    st.attached = true;
+                    return st;
+                }
+            }
             return DaemonStatus::default();
         }
         let end = start.saturating_add(PORT_SCAN);
@@ -562,9 +592,13 @@ fn extract_embedded_daemon(dir: &Path) -> Option<PathBuf> {
 /// daemon or a foreign process on :7400 is deliberately NOT matched, so the shell
 /// spawns its own instead, as dev builds and older installers do.
 async fn discover_system_service() -> Option<u16> {
-    let st = probe_healthz(PORT_START).await;
+    discover_system_service_on(PORT_START).await
+}
+
+async fn discover_system_service_on(port: u16) -> Option<u16> {
+    let st = probe_healthz(port).await;
     if st.running && st.service_mode == "system" {
-        Some(PORT_START)
+        Some(port)
     } else {
         None
     }
@@ -572,7 +606,9 @@ async fn discover_system_service() -> Option<u16> {
 
 async fn probe_healthz(port: u16) -> DaemonStatus {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_millis(400))
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(HEALTHZ_TIMEOUT)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let url = format!("http://127.0.0.1:{port}/healthz");
@@ -620,5 +656,53 @@ async fn probe_healthz(port: u16) -> DaemonStatus {
             }
         }
         Err(_) => DaemonStatus::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_healthz(body: &'static str, delay: Duration) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn discover_system_service_matches_system_mode_even_when_slow() {
+        let port = spawn_mock_healthz(
+            r#"{"state":"connected","service_mode":"system","version":"3.7.0"}"#,
+            Duration::from_millis(600),
+        )
+        .await;
+        assert_eq!(discover_system_service_on(port).await, Some(port));
+    }
+
+    #[tokio::test]
+    async fn discover_system_service_ignores_user_mode() {
+        let port = spawn_mock_healthz(
+            r#"{"state":"connected","service_mode":"user","version":"3.7.0"}"#,
+            Duration::ZERO,
+        )
+        .await;
+        assert_eq!(discover_system_service_on(port).await, None);
     }
 }

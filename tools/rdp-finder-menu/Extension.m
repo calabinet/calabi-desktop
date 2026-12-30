@@ -74,8 +74,20 @@
         }
     }
     NSMenu *menu=[[NSMenu alloc] initWithTitle:@""];
-    RdpLocale locale=self.clientLocale;
-    if(locale==RdpLocaleInvalid)locale=rdp_locale_parse([board stringForType:RDP_PASTEBOARD_LOCALE].UTF8String);
+    RdpLocale locale=RdpLocaleEnglish;
+    NSString *osLang=[[NSLocale preferredLanguages].firstObject lowercaseString];
+    if(osLang.length){
+        if([osLang hasPrefix:@"zh"]){
+            locale=([osLang containsString:@"hant"] || [osLang hasSuffix:@"-tw"] || [osLang hasSuffix:@"-hk"] || [osLang hasSuffix:@"-mo"])
+                ? RdpLocaleTraditional : RdpLocaleSimplified;
+        }else if([osLang hasPrefix:@"ja"]){ locale=RdpLocaleJapanese; }
+        else if([osLang hasPrefix:@"ko"]){ locale=RdpLocaleKorean; }
+        else if([osLang hasPrefix:@"de"]){ locale=RdpLocaleGerman; }
+        else if([osLang hasPrefix:@"fr"]){ locale=RdpLocaleFrench; }
+        else if([osLang hasPrefix:@"es"]){ locale=RdpLocaleSpanish; }
+        else if([osLang hasPrefix:@"it"]){ locale=RdpLocaleItalian; }
+        else if([osLang hasPrefix:@"pt"]){ locale=RdpLocalePortuguese; }
+    }
     NSMenuItem *item=[[NSMenuItem alloc] initWithTitle:RDP_NS_IN(locale,PasteRemote) action:@selector(pasteRemoteFiles:) keyEquivalent:@""];
     item.target=self;
     NSString *path=[[NSBundle bundleForClass:self.class] pathForResource:@"calabi-menu" ofType:@"png"];

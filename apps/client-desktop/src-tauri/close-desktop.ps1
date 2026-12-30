@@ -12,6 +12,10 @@ function Get-CalabiUpgradeRole($Process, [string]$Directory) {
         $helper = [IO.Path]::GetFullPath((Join-Path $Directory "rdp/$name"))
         if ([string]::Equals($Process.ExecutablePath, $helper, [StringComparison]::OrdinalIgnoreCase)) { return 'remote-helper' }
     }
+    # Only the one waiting to put the screens back: it can run for hours, and the service starts it again.
+    $agent = [IO.Path]::GetFullPath((Join-Path $Directory 'calabi-win-remote-host.exe'))
+    if ([string]::Equals($Process.ExecutablePath, $agent, [StringComparison]::OrdinalIgnoreCase) -and
+        $Process.CommandLine -match '^(?:"[^"]+"|\S+)\s+--finish-restore\s*$') { return 'remote-helper' }
     # Exclude the system daemon, interactive CLI and every other installation.
     if ([string]::Equals($Process.ExecutablePath, $daemon, [StringComparison]::OrdinalIgnoreCase) -and
         $Process.CommandLine -match '^(?:"[^"]+"|\S+)\s+mesh\s+files\s+--(?:stdio|background)(?:\s|$)') { return 'file-agent' }
@@ -36,6 +40,17 @@ function Stop-CalabiUpgradeProcess($Target) {
     } finally { $process.Dispose() }
 }
 
+# A remote session that ends because the service stops can leave this process behind,
+# after the first cleanup has already run. Its record stays on disk, and the service
+# finishes the job when it starts again.
+function Stop-CalabiFinishRestore([string]$Directory) {
+    try {
+        foreach ($target in @(Get-CimInstance Win32_Process -Filter "Name='calabi-win-remote-host.exe'")) {
+            if (Get-CalabiUpgradeRole $target $Directory) { Stop-CalabiUpgradeProcess $target }
+        }
+    } catch { } # The file check goes on, and names the file if it stays locked.
+}
+
 function Wait-CalabiUpgradeFiles([string]$Directory, [int]$Seconds) {
     # Open existing files without truncating/writing. Probe write access as well
     # as sharing: process exit alone does not prove image sections are released.
@@ -54,6 +69,7 @@ function Wait-CalabiUpgradeFiles([string]$Directory, [int]$Seconds) {
             finally { if ($handle) { $handle.Dispose() } }
         }
         if (-not $busy.Count) { return }
+        Stop-CalabiFinishRestore $Directory
         if ([DateTime]::UtcNow -ge $deadline) { throw ("Files remain locked or unwritable after ${Seconds}s:`r`n" + ($busy -join "`r`n")) }
         Start-Sleep -Milliseconds 500
     } while ($true)
@@ -112,7 +128,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         }
         # Stop the shell first so it cannot recreate its file agent.
         foreach ($role in @('desktop', 'file-agent', 'remote-helper')) {
-            $targets = Get-CimInstance Win32_Process -Filter "Name='calabi-desktop.exe' OR Name='calabi.exe' OR Name='calabi-rdp.exe' OR Name='calabi-paste.exe'"
+            $targets = Get-CimInstance Win32_Process -Filter "Name='calabi-desktop.exe' OR Name='calabi.exe' OR Name='calabi-rdp.exe' OR Name='calabi-paste.exe' OR Name='calabi-win-remote-host.exe'"
             foreach ($target in $targets) {
                 if ((Get-CalabiUpgradeRole $target $InstallDir) -eq $role) { Stop-CalabiUpgradeProcess $target }
             }

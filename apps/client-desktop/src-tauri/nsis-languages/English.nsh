@@ -52,3 +52,9 @@ LangString calabiRemovingService ${LANG_ENGLISH} "Removing the Calabi background
 !include "${CALABI_MAINTENANCE_FILE}"
 
 LangString calabiFileAgentSetupFailed ${LANG_ENGLISH} "Could not configure the Calabi file agent sign-in task.$\r$\n$\r$\nTechnical details: $R1"
+LangString calabiVddInstall ${LANG_ENGLISH} "Installing the Calabi virtual display driver..."
+LangString calabiVddRemove ${LANG_ENGLISH} "Removing the Calabi virtual display driver..."
+LangString calabiVddFailed ${LANG_ENGLISH} "Virtual display maintenance failed. Close remote sessions and check driver trust.$\r$\n$R1"
+LangString calabiVddConsent ${LANG_ENGLISH} "Optional virtual display for test machines only. Trust Calabi Local Test Driver for all users? This adds the certificate to Trusted Root Certification Authorities and Trusted Publishers and allows other code signed with it to be trusted.$\r$\n$\r$\nSHA-256: $R2$\r$\n$\r$\nChoose No to continue without the virtual display. Boot settings will not change."
+LangString calabiVddFallback ${LANG_ENGLISH} "The test driver is unavailable. Installation will continue with driverless remote access. Virtual displays and physical display disconnection are unavailable. See vdd-disabled.log in the installation folder.$\r$\n$\r$\n$R1"
+LangString calabiRestartForPrivacy ${LANG_ENGLISH} "Calabi is installed.$\r$\n$\r$\nThis PC accepts high frame rate remote control. Restart it when convenient: until then, menus and the pointer can show on its screen during a private remote session."

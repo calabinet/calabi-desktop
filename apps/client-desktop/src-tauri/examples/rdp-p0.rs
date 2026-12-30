@@ -6,6 +6,7 @@ fn main() {
     use tauri::{Manager, RunEvent, WindowEvent};
     extern "C" {
         fn calabi_ssh_login() -> i32;
+        fn calabi_mac_login() -> i32;
         fn calabi_ssh_confirm(prompt: *const std::ffi::c_char, directory: *const std::ffi::c_char) -> i32;
         fn calabi_rdp_prompt(window: *mut std::ffi::c_void);
         fn calabi_rdp_request_stop() -> bool;
@@ -16,6 +17,7 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref() {
         Some(mode) if mode == "--ssh-login" => std::process::exit(unsafe { calabi_ssh_login() }),
+        Some(mode) if mode == "--mac-login" => std::process::exit(unsafe { calabi_mac_login() }),
         Some(mode) if mode == "--ssh-confirm" => {
             use std::ffi::CString;
             use std::os::unix::ffi::OsStrExt;

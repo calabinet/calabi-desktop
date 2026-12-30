@@ -2,10 +2,26 @@
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
 #endif
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <windows.h>
+#include <fcntl.h>
+static int disabledNotices;
+static int capture_notice(HWND owner,LPCWSTR text,LPCWSTR caption,UINT flags);
+#define MessageBoxW capture_notice
 #define wWinMain helper_entry_unused
 #include "windows_window.c"
 #undef wWinMain
 #include <assert.h>
+#include <io.h>
+static int capture_notice(HWND owner,LPCWSTR text,LPCWSTR caption,UINT flags) {
+    if(!wcscmp(caption,rdp_text(Rdp_OfficeDisabled))){
+        assert(wcsstr(text,rdp_text(Rdp_OfficeDisabledHelp)));
+        assert((wcsstr(text,rdp_text(Rdp_OfficeAlternative))!=NULL)==nativeOffered);
+        disabledNotices++;
+    }
+    return IDOK;
+}
 static HANDLE gate;
 static LONG attempts;
 static uint16_t attemptedPort;
@@ -157,6 +173,31 @@ static void save_login_screenshot(HWND dlg) {
     assert(WriteFile(file,pixels,size,&written,NULL));CloseHandle(file);
     SelectObject(dc,old);DeleteObject(region);DeleteObject(bitmap);DeleteDC(dc);ReleaseDC(dlg,screen);
 }
+// The controls below the status line overlap their old places when they move: pixels carried along
+// are partly those of a neighbour, and would stay. Nothing is painted on this private desktop, so
+// look at how the move is asked for.
+static WNDPROC movedProc;
+static unsigned moves,carried;
+static LRESULT CALLBACK watch_move(HWND hwnd,UINT m,WPARAM wp,LPARAM lp) {
+    if(m==WM_WINDOWPOSCHANGING && !(((WINDOWPOS*)lp)->flags&SWP_NOMOVE)){
+        moves++;
+        if(!(((WINDOWPOS*)lp)->flags&(SWP_NOREDRAW|SWP_NOCOPYBITS)))carried++;
+    }
+    return CallWindowProcW(movedProc,hwnd,m,wp,lp);
+}
+static void assert_moved_footer_repaints(void) {
+    HWND dlg=CreateDialogParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_LOGIN),NULL,login_proc,(LPARAM)L"100.64.0.36");assert(dlg);
+    const int ids[]={IDC_FILES,IDC_AUDIO,IDC_REMEMBER,IDC_FORGET,IDC_MODE_HINT,IDC_MODE,IDCANCEL,IDOK};
+    for(unsigned i=0;i<ARRAYSIZE(ids);i++){
+        HWND child=GetDlgItem(dlg,ids[i]);
+        movedProc=(WNDPROC)GetWindowLongPtrW(child,GWLP_WNDPROC);moves=carried=0;
+        SetWindowLongPtrW(child,GWLP_WNDPROC,(LONG_PTR)watch_move);
+        shift_login_footer(dlg,19);
+        SetWindowLongPtrW(child,GWLP_WNDPROC,(LONG_PTR)movedProc);
+        assert(moves==1 && !carried);
+    }
+    DestroyWindow(dlg);
+}
 static void pump(void) {
     MSG m;while(PeekMessageW(&m,NULL,0,0,PM_REMOVE)) {
         if(m.message!=WM_QUIT){TranslateMessage(&m);DispatchMessageW(&m);}
@@ -193,20 +234,170 @@ static void test_localized_login(BOOL ssh) {
         assert(!wcscmp(caption,rdp_text_in((RdpLocale)i,Rdp_PlayRemoteAudio)));
         assert(shown(GetDlgItem(localized,IDC_AUDIO))==!ssh);
         assert(IsDlgButtonChecked(localized,IDC_AUDIO)==BST_UNCHECKED);
-        assert(shown(GetDlgItem(localized,IDC_PORT)) && shown(GetDlgItem(localized,IDC_PORT_LABEL)));
+        // Only the SSH login shows a port; remote login connects to the port it is given.
+        assert(shown(GetDlgItem(localized,IDC_PORT))==ssh && shown(GetDlgItem(localized,IDC_PORT_LABEL))==ssh);
+        assert(!shown(GetDlgItem(localized,IDC_MODE)) && !shown(GetDlgItem(localized,IDC_MODE_HINT)));
         assert(login_port(localized)==(ssh?22:PROBE_RDP_DEFAULT_PORT));
         assert_login_columns(localized);
         assert_login_surface(localized);
         assert_login_frame(localized);
         assert_child_background_clipped(localized);
         if(!ssh && !strcmp(rdp_locale_codes[i],"zh-CN")){
-            SetDlgItemTextW(localized,IDC_ACCOUNT,L"waiwofei");
+            SetDlgItemTextW(localized,IDC_ACCOUNT,L"alex");
             save_login_screenshot(localized);
         }
         assert(!shown(GetDlgItem(localized,IDC_HINT)));
         HWND frame=((LoginFrame*)GetPropW(localized,LOGIN_FRAME_PROP))->hwnd;
         DestroyWindow(localized);assert(!IsWindow(frame));
     }
+}
+// The Mac login: no port row; the sound option shown, unticked, under the
+// card; ticking it adds " audio=1" after the password on the line sent to the desktop shell.
+static void mac_line(HWND dlg,char *line,size_t size) {
+    char path[MAX_PATH];GetTempPathA(MAX_PATH,path);strcat(path,"calabi-mac-login-line.txt");
+    fflush(stdout);int saved=_dup(_fileno(stdout));
+    assert(freopen(path,"w",stdout));
+    SendMessageW(dlg,WM_COMMAND,IDOK,0);
+    fflush(stdout);_dup2(saved,_fileno(stdout));_close(saved);
+    FILE *f=fopen(path,"r");assert(f);
+    line[0]=0;char row[4096];
+    while(fgets(row,sizeof(row),f))if(!strncmp(row,"ssh-connect ",12)){strncpy(line,row,size-1);line[size-1]=0;}
+    fclose(f);DeleteFileA(path);
+    line[strcspn(line,"\r\n")]=0;
+    // The window now waits for the shell's answer: give it one, as the shell would after a wrong password.
+    SendMessageW(dlg,MSG_SSH_RESULT,SSH_AUTH,0);
+}
+static void test_mac_login(void) {
+    sshLogin=TRUE;macLogin=TRUE;
+    // The desktop shell always passes the key a Mac's remembered password is filed under.
+    SetEnvironmentVariableW(L"CALABI_RDP_CREDENTIAL_KEY",L"0000000000000000000000000000000000000000000000000000000000000000");
+    for(int i=0;i<RdpLocaleCount;i++){
+        SetEnvironmentVariableA("CALABI_UI_LOCALE",rdp_locale_codes[i]);
+        HWND dlg=CreateDialogParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_LOGIN),NULL,login_proc,(LPARAM)L"100.64.0.38");
+        assert(dlg);
+        assert(!shown(GetDlgItem(dlg,IDC_PORT)));
+        HWND files=GetDlgItem(dlg,IDC_FILES),audio=GetDlgItem(dlg,IDC_AUDIO);
+        assert(shown(files) && IsDlgButtonChecked(dlg,IDC_FILES)==BST_CHECKED);
+        assert(shown(audio) && IsDlgButtonChecked(dlg,IDC_AUDIO)==BST_UNCHECKED);
+        wchar_t caption[200];GetWindowTextW(audio,caption,ARRAYSIZE(caption));
+        assert(!wcscmp(caption,rdp_text_in((RdpLocale)i,Rdp_PlayRemoteAudio)));
+        GetWindowTextW(files,caption,ARRAYSIZE(caption));
+        assert(!wcscmp(caption,rdp_text_in((RdpLocale)i,Rdp_AllowFiles)));
+        assert(bounds(files).top>=bounds(GetDlgItem(dlg,IDC_PASSWORD)).bottom);
+        assert(bounds(audio).top>=bounds(files).bottom);
+        assert(shown(GetDlgItem(dlg,IDC_REMEMBER)) && bounds(GetDlgItem(dlg,IDC_REMEMBER)).top>=bounds(audio).bottom);
+        assert(bounds(GetDlgItem(dlg,IDOK)).bottom<=bounds(dlg).bottom);
+        assert_login_frame(dlg);
+        DestroyWindow(dlg);
+    }
+    SetEnvironmentVariableW(L"CALABI_UI_LOCALE",L"zh-CN");
+    SetEnvironmentVariableW(L"CALABI_SSH_PORT",L"17403"); // what the desktop shell passes for a Mac
+    HWND dlg=CreateDialogParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_LOGIN),NULL,login_proc,(LPARAM)L"100.64.0.38");
+    assert(dlg);
+    loginWindow=dlg;
+    char line[4096];
+    SetDlgItemTextW(dlg,IDC_ACCOUNT,L"me");SetDlgItemTextW(dlg,IDC_PASSWORD,L"pw");
+    mac_line(dlg,line,sizeof(line));
+    assert(!strcmp(line,"ssh-connect 6d65 17403 0 0 7077 files=1"));
+    SetDlgItemTextW(dlg,IDC_PASSWORD,L"pw");
+    SendDlgItemMessageW(dlg,IDC_AUDIO,BM_CLICK,0,0);
+    mac_line(dlg,line,sizeof(line));
+    assert(!strcmp(line,"ssh-connect 6d65 17403 0 0 7077 audio=1 files=1"));
+    SetDlgItemTextW(dlg,IDC_PASSWORD,L"pw");
+    SendDlgItemMessageW(dlg,IDC_FILES,BM_CLICK,0,0);
+    SendDlgItemMessageW(dlg,IDC_AUDIO,BM_CLICK,0,0);
+    mac_line(dlg,line,sizeof(line));
+    assert(!strcmp(line,"ssh-connect 6d65 17403 0 0 7077"));
+    DestroyWindow(dlg);loginWindow=NULL;
+    SetEnvironmentVariableW(L"CALABI_SSH_PORT",NULL);
+    SetEnvironmentVariableW(L"CALABI_RDP_CREDENTIAL_KEY",NULL);
+    sshLogin=FALSE;macLogin=FALSE;
+    puts("Mac login: files (ticked) and sound (unticked) options shown in 10 locales, sent as files=1 / audio=1.");
+}
+// Remote login to a Windows computer that offers both ways: the button says which one, and the high
+// frame rate one hands the account to the desktop shell instead of starting an RDP session.
+static void test_two_modes(void) {
+    sshLogin=FALSE;macLogin=FALSE;
+    SetEnvironmentVariableW(L"CALABI_LOGIN_NATIVE",L"1");
+    SetEnvironmentVariableW(L"CALABI_RDP_PORT",L"3390");
+    for(int i=0;i<RdpLocaleCount;i++){
+        SetEnvironmentVariableA("CALABI_UI_LOCALE",rdp_locale_codes[i]);
+        for(int native=0;native<2;native++){
+            SetEnvironmentVariableW(L"CALABI_LOGIN_MODE",native?L"native":L"rdp");
+            HWND dlg=CreateDialogParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_LOGIN),NULL,login_proc,(LPARAM)L"100.64.0.36");
+            assert(dlg && nativeOffered && nativeMode==native);
+            HWND hint=GetDlgItem(dlg,IDC_MODE_HINT),ok=GetDlgItem(dlg,IDOK),arrow=GetDlgItem(dlg,IDC_MODE);
+            assert(shown(hint) && shown(arrow) && !shown(GetDlgItem(dlg,IDC_PORT)));
+            wchar_t text[200];GetWindowTextW(hint,text,ARRAYSIZE(text));
+            assert(!wcscmp(text,rdp_text(native?Rdp_FrameNote:Rdp_OfficeNote)));
+            // The line fits, both names fit their button, and nothing overlaps.
+            HDC dc=GetDC(dlg);
+            const struct {HWND control;RdpMessage message;} fits[]={
+                {hint,Rdp_OfficeNote},{hint,Rdp_FrameNote},{ok,Rdp_OfficeConnect},{ok,Rdp_FrameConnect}};
+            for(unsigned k=0;k<ARRAYSIZE(fits);k++){
+                HGDIOBJ font=SelectObject(dc,(HFONT)SendMessageW(fits[k].control,WM_GETFONT,0,0));
+                RECT size={0},room=bounds(fits[k].control);
+                DrawTextW(dc,rdp_text(fits[k].message),-1,&size,DT_CALCRECT|DT_SINGLELINE|DT_NOPREFIX);
+                assert(size.right<=room.right-room.left);
+                SelectObject(dc,font);
+            }
+            const RdpMessage notes[]={Rdp_FrameBusy,Rdp_SoundMovesHere};
+            for(unsigned k=0;k<ARRAYSIZE(notes);k++){
+                HWND status=GetDlgItem(dlg,IDC_HINT);
+                HGDIOBJ font=SelectObject(dc,(HFONT)SendMessageW(status,WM_GETFONT,0,0));
+                RECT room=bounds(status),size={0,0,room.right-room.left,0};
+                DrawTextW(dc,rdp_text(notes[k]),-1,&size,DT_CALCRECT|DT_WORDBREAK|DT_NOPREFIX);
+                if(size.bottom>room.bottom-room.top)printf("does not fit: %s note %u\n",rdp_locale_codes[i],k);
+                assert(size.bottom<=room.bottom-room.top);
+                SelectObject(dc,font);
+            }
+            // The sound note comes and goes with its box and leaves the window as it was.
+            int before=bounds(dlg).bottom-bounds(dlg).top;
+            SendDlgItemMessageW(dlg,IDC_AUDIO,BM_CLICK,0,0);
+            GetDlgItemTextW(dlg,IDC_HINT,text,ARRAYSIZE(text));
+            assert(shown(GetDlgItem(dlg,IDC_HINT)) && !wcscmp(text,rdp_text(Rdp_SoundMovesHere)));
+            assert(bounds(GetDlgItem(dlg,IDC_FILES)).top>=bounds(GetDlgItem(dlg,IDC_HINT)).bottom);
+            SendDlgItemMessageW(dlg,IDC_AUDIO,BM_CLICK,0,0);
+            assert(!shown(GetDlgItem(dlg,IDC_HINT)) && bounds(dlg).bottom-bounds(dlg).top==before);
+            ReleaseDC(dlg,dc);
+            assert(bounds(hint).top>=bounds(GetDlgItem(dlg,IDC_REMEMBER)).bottom);
+            assert(bounds(ok).top>=bounds(hint).bottom && bounds(ok).right<bounds(arrow).left);
+            assert(bounds(arrow).bottom<=bounds(dlg).bottom);
+            if(native && !strcmp(rdp_locale_codes[i],"zh-CN")){
+                SetDlgItemTextW(dlg,IDC_ACCOUNT,L"alex");
+                save_login_screenshot(dlg);
+            }
+            DestroyWindow(dlg);
+        }
+    }
+    SetEnvironmentVariableW(L"CALABI_UI_LOCALE",L"zh-CN");
+    SetEnvironmentVariableW(L"CALABI_LOGIN_MODE",L"native");
+    HWND dlg=CreateDialogParamW(GetModuleHandleW(NULL),MAKEINTRESOURCEW(IDD_LOGIN),NULL,login_proc,(LPARAM)L"100.64.0.36");
+    assert(dlg);
+    loginWindow=dlg;connecting=FALSE;
+    char line[4096];
+    SetDlgItemTextW(dlg,IDC_ACCOUNT,L"me");SetDlgItemTextW(dlg,IDC_PASSWORD,L"pw");
+    mac_line(dlg,line,sizeof(line));
+    assert(!strcmp(line,"ssh-connect 6d65 3390 0 0 7077 files=1"));
+    // The shell said the password was wrong: the same window asks again, and stays with this way.
+    wchar_t text[200];GetDlgItemTextW(dlg,IDC_HINT,text,ARRAYSIZE(text));
+    assert(!wcscmp(text,rdp_text(Rdp_LoginFailed)));
+    assert(!connecting && IsWindowEnabled(GetDlgItem(dlg,IDOK)) && !IsWindowEnabled(GetDlgItem(dlg,IDC_MODE)));
+    // Another computer has the high frame rate session: say so, keep what was typed, and let the
+    // person take the other way.
+    strcpy(password,"pw");usedSavedPassword=FALSE;connecting=nativeHandedOff=TRUE;
+    native_result(dlg,SSH_BUSY);
+    GetDlgItemTextW(dlg,IDC_HINT,text,ARRAYSIZE(text));
+    assert(!wcscmp(text,rdp_text(Rdp_FrameBusy)));
+    GetDlgItemTextW(dlg,IDC_PASSWORD,text,ARRAYSIZE(text));
+    assert(!wcscmp(text,L"pw") && !password[0]);
+    assert(!connecting && !nativeHandedOff && IsWindowEnabled(GetDlgItem(dlg,IDC_MODE)));
+    DestroyWindow(dlg);loginWindow=NULL;
+    SetEnvironmentVariableW(L"CALABI_LOGIN_NATIVE",NULL);
+    SetEnvironmentVariableW(L"CALABI_LOGIN_MODE",NULL);
+    SetEnvironmentVariableW(L"CALABI_RDP_PORT",NULL);
+    nativeOffered=nativeMode=nativeHandedOff=FALSE;
+    puts("Two-way login: office / high frame rate named in 10 locales, high frame rate handed to the shell.");
 }
 int main(void) {
     SetProcessDPIAware(); // Match the actual helper before creating any dialog.
@@ -251,6 +442,8 @@ int main(void) {
     SetEnvironmentVariableW(L"CALABI_SSH_PORT",NULL);
     SetEnvironmentVariableW(L"CALABI_RDP_ACCOUNT_HINT",NULL);
     SetEnvironmentVariableW(L"CALABI_RDP_CREDENTIAL_KEY",NULL);
+    test_mac_login();
+    test_two_modes();
     rdpLoginParent=GetCurrentProcessId();
     WNDCLASSW wc={0};wc.lpfnWndProc=proc;wc.hInstance=GetModuleHandleW(NULL);wc.lpszClassName=L"LoginSessionFixture";assert(RegisterClassW(&wc));
     gate=CreateEventW(NULL,TRUE,FALSE,NULL);assert(gate);scenario=1;create_form();
@@ -268,6 +461,24 @@ int main(void) {
     HWND rdpHint=GetDlgItem(loginWindow,IDC_HINT),rdpFiles=GetDlgItem(loginWindow,IDC_FILES);
     RECT rdpCompact=bounds(loginWindow);
     assert(!shown(rdpHint) && bounds(rdpFiles).top<bounds(rdpHint).bottom);
+    // A disabled host is reported before account validation, without dialing.
+    int pipefd[2];assert(!_pipe(pipefd,1024,_O_BINARY));
+    assert(_write(pipefd[1],"rdp-disabled\nrdp-continue\n",26)==26);
+    _close(pipefd[1]);
+    int original=_dup(_fileno(stdin));
+    assert(!_dup2(pipefd[0],_fileno(stdin)));_close(pipefd[0]);
+    clearerr(stdin);
+    _putenv_s("CALABI_RDP_CHECK_SWITCH","1");
+    SetDlgItemTextW(loginWindow,IDC_ACCOUNT,L"");
+    SendMessageW(loginWindow,WM_COMMAND,IDOK,0);wait_idle();
+    assert(disabledNotices==1 && !attempts && IsWindowEnabled(GetDlgItem(loginWindow,IDOK)));
+    SendMessageW(loginWindow,WM_COMMAND,IDOK,0);wait_idle();
+    wchar_t prompt[256];
+    GetDlgItemTextW(loginWindow,IDC_HINT,prompt,ARRAYSIZE(prompt));
+    assert(disabledNotices==1 && !attempts && !wcscmp(prompt,rdp_text(Rdp_EnterAccount)));
+    _putenv_s("CALABI_RDP_CHECK_SWITCH","");
+    if(original>=0){_dup2(original,_fileno(stdin));_close(original);}
+    SetDlgItemTextW(loginWindow,IDC_ACCOUNT,L"fixture-user");
     SetDlgItemTextW(loginWindow,IDC_PORT,L"65536");
     SendMessageW(loginWindow,WM_COMMAND,IDOK,0);
     assert(!connecting && !attempts);
@@ -314,6 +525,7 @@ int main(void) {
     probe_reconnecting(2);pump();assert(shown(window) && !ready);
     toggle(window);GetClientRect(window,&client);toolbar_pointer((POINT){client.right/2,0},TRUE,1600);
     SendMessageW(sessionToolbar,WM_COMMAND,TOOL_END_SESSION,0);wait_idle();assert(!IsWindow(window));
+    assert_moved_footer_repaints();
     scenario=3;ResetEvent(gate);create_form();SendMessageW(loginWindow,WM_COMMAND,IDOK,0);
     SendMessageW(loginWindow,WM_CLOSE,0,0);assert(!loginWindow && !shown(window));
     SetEvent(gate);wait_idle();assert(!IsWindow(window));

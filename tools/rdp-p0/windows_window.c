@@ -18,13 +18,26 @@
 #include "clipboard.h"
 #include "clipboard_payload.h"
 #include "rdp_locale.h"
+#include "rdp_switch.h"
+
+#define MSG_RDP_SWITCH (WM_APP+6)
+static BOOL checkingSwitch;
+static unsigned switchPort;
+static DWORD WINAPI check_rdp_switch(LPVOID dlg) {
+    BOOL disabled = rdp_switch_disabled(switchPort);
+    PostMessageW((HWND)dlg, MSG_RDP_SWITCH, disabled, 0);
+    return 0;
+}
 
 #define MSG_DONE (WM_APP+1)
 #define MSG_FIRST_FRAME (WM_APP+3)
 #define MSG_RECONNECTING (WM_APP+4)
 #define MSG_SSH_RESULT (WM_APP+5)
 static HWND loginWindow;
-static BOOL connecting,sshLogin;
+static BOOL connecting,sshLogin,macLogin;
+// One dialog for both ways into a Windows computer: the RDP session this helper runs itself, or the
+// shell's high frame rate session, which this window then only signs in to.
+static BOOL nativeOffered,nativeMode,nativeHandedOff;
 static DWORD rdpLoginParent;
 static void login_failed(unsigned code);
 static void cancel_login(void);
@@ -73,6 +86,7 @@ static unsigned login_port(HWND dlg) {
 
 static BOOL credential_target(const wchar_t *account,unsigned port,wchar_t *target) {
     if(!credentialKey[0] || !*account || !port)return FALSE;
+    if(macLogin)return swprintf(target,1024,L"Calabi/Mac/%ls/%u/%ls",credentialKey,port,account)>0;
     if(sshLogin)return swprintf(target,1024,L"Calabi/SSH/%ls/%u/%ls",credentialKey,port,account)>0;
     if(port==PROBE_RDP_DEFAULT_PORT)return swprintf(target,1024,L"Calabi/RDP/%ls/%ls",credentialKey,account)>0;
     return swprintf(target,1024,L"Calabi/RDPPort/%ls/%u/%ls",credentialKey,port,account)>0;
@@ -94,7 +108,7 @@ static void login_refresh_password_hint(HWND dlg) {
     BOOL saved=login_has_saved_password(dlg,account);
     ShowWindow(GetDlgItem(dlg,IDC_FORGET),saved?SW_SHOW:SW_HIDE);
     SendDlgItemMessageW(dlg,IDC_PASSWORD,0x1501,TRUE,(LPARAM)rdp_text(saved?Rdp_UseSaved:
-        sshLogin?Rdp_SshKeyHint:Rdp_PasswordPlaceholder));
+        sshLogin&&!macLogin?Rdp_SshKeyHint:Rdp_PasswordPlaceholder));
 }
 
 static void layout_login_fields(HWND dlg) {
@@ -136,30 +150,84 @@ static void layout_login_buttons(HWND dlg) {
     HGDIOBJ font=SelectObject(dc,(HFONT)SendDlgItemMessageW(dlg,IDOK,WM_GETFONT,0,0));
     UINT dpi=GetDpiForWindow(dlg);
     int primary=MulDiv(108,dpi,96),cancel=MulDiv(68,dpi,96),padding=MulDiv(24,dpi,96);
-    const RdpMessage messages[]={Rdp_Connect,Rdp_Connecting,Rdp_Cancel};
+    const RdpMessage messages[]={nativeOffered?Rdp_OfficeConnect:Rdp_Connect,Rdp_Connecting,Rdp_Cancel,
+        nativeOffered?Rdp_FrameConnect:Rdp_Connect};
     for(unsigned i=0;i<ARRAYSIZE(messages);i++){
         RECT size={0};DrawTextW(dc,rdp_text(messages[i]),-1,&size,DT_CALCRECT|DT_SINGLELINE|DT_NOPREFIX);
         if(i==2)cancel=max(cancel,size.right+padding);else primary=max(primary,size.right+padding);
     }
     SelectObject(dc,font);ReleaseDC(dlg,dc);
     RECT r;GetWindowRect(GetDlgItem(dlg,IDOK),&r);MapWindowPoints(NULL,dlg,(POINT*)&r,2);
-    int x=r.right-primary,gap=MulDiv(8,dpi,96);
+    int gap=MulDiv(8,dpi,96),arrow=0;
+    if(nativeOffered){
+        // The arrow takes the right end of the button, one pixel apart from it.
+        arrow=MulDiv(24,dpi,96);
+        SetWindowPos(GetDlgItem(dlg,IDC_MODE),NULL,r.right-arrow,r.top,arrow,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
+        ShowWindow(GetDlgItem(dlg,IDC_MODE),SW_SHOWNA);
+        arrow+=1;
+    }
+    int x=r.right-arrow-primary;
     SetWindowPos(GetDlgItem(dlg,IDOK),NULL,x,r.top,primary,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
     SetWindowPos(GetDlgItem(dlg,IDCANCEL),NULL,x-gap-cancel,r.top,cancel,r.bottom-r.top,SWP_NOZORDER|SWP_NOACTIVATE);
 }
 
 static void shift_login_footer(HWND dlg,int units) {
-    RECT offset={0,0,0,units};MapDialogRect(dlg,&offset);
-    const int ids[]={IDC_FILES,IDC_AUDIO,IDC_REMEMBER,IDC_FORGET,IDCANCEL,IDOK};
+    // Rounded the same both ways, so moving back ends where it started.
+    RECT offset={0,0,0,abs(units)};MapDialogRect(dlg,&offset);
+    if(units<0)offset.bottom=-offset.bottom;
+    const int ids[]={IDC_FILES,IDC_AUDIO,IDC_REMEMBER,IDC_FORGET,IDC_MODE_HINT,IDC_MODE,IDCANCEL,IDOK};
     for(unsigned i=0;i<ARRAYSIZE(ids);i++){
         HWND control=GetDlgItem(dlg,ids[i]);
         RECT rect;GetWindowRect(control,&rect);
         MapWindowPoints(NULL,dlg,(POINT*)&rect,2);
-        SetWindowPos(control,NULL,rect.left,rect.top+offset.bottom,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+        // Without NOREDRAW each control carries the pixels at its old place along, by then
+        // partly those of the control moved before it, and Windows takes them for painted.
+        SetWindowPos(control,NULL,rect.left,rect.top+offset.bottom,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW);
     }
     RECT frame;GetWindowRect(dlg,&frame);
     SetWindowPos(dlg,NULL,0,0,frame.right-frame.left,frame.bottom-frame.top+offset.bottom,
         SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+    RedrawWindow(dlg,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
+}
+
+// What the chosen way is good for, on its own line above the buttons.
+static void show_mode_hint(HWND dlg) {
+    HWND hint=GetDlgItem(dlg,IDC_MODE_HINT);
+    RECT row={0,0,0,14};MapDialogRect(dlg,&row);
+    RECT at;GetWindowRect(GetDlgItem(dlg,IDOK),&at);MapWindowPoints(NULL,dlg,(POINT*)&at,2);
+    RECT place;GetWindowRect(hint,&place);MapWindowPoints(NULL,dlg,(POINT*)&place,2);
+    SetWindowPos(hint,NULL,place.left,at.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    const int ids[]={IDC_MODE,IDCANCEL,IDOK};
+    for(unsigned i=0;i<ARRAYSIZE(ids);i++){
+        HWND control=GetDlgItem(dlg,ids[i]);
+        RECT r;GetWindowRect(control,&r);MapWindowPoints(NULL,dlg,(POINT*)&r,2);
+        SetWindowPos(control,NULL,r.left,r.top+row.bottom,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    }
+    RECT frame;GetWindowRect(dlg,&frame);
+    SetWindowPos(dlg,NULL,0,0,frame.right-frame.left,frame.bottom-frame.top+row.bottom,
+        SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+    SetWindowTextW(hint,rdp_text(nativeMode?Rdp_FrameNote:Rdp_OfficeNote));
+    ShowWindow(hint,SW_SHOWNA);
+}
+
+static void choose_login_mode(HWND dlg) {
+    HMENU menu=CreatePopupMenu();
+    if(!menu)return;
+    for(unsigned i=0;i<2;i++){
+        wchar_t item[200];
+        swprintf(item,ARRAYSIZE(item),L"%ls\t%ls",rdp_text(i?Rdp_FrameConnect:Rdp_OfficeConnect),
+            rdp_text(i?Rdp_FrameNote:Rdp_OfficeNote));
+        AppendMenuW(menu,MF_STRING|((unsigned)nativeMode==i?MF_CHECKED:0),i+1,item);
+    }
+    RECT r;GetWindowRect(GetDlgItem(dlg,IDC_MODE),&r);
+    int chosen=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTALIGN|TPM_TOPALIGN,r.right,r.bottom+2,0,dlg,NULL);
+    DestroyMenu(menu);
+    if(!chosen)return;
+    nativeMode=chosen==2;
+    SetWindowTextW(GetDlgItem(dlg,IDC_MODE_HINT),rdp_text(nativeMode?Rdp_FrameNote:Rdp_OfficeNote));
+    InvalidateRect(dlg,NULL,TRUE);
+    InvalidateRect(GetDlgItem(dlg,IDOK),NULL,FALSE);
+    SetFocus(GetDlgItem(dlg,IDOK));
 }
 
 static void set_login_hint(HWND dlg,const wchar_t *text) {
@@ -170,6 +238,17 @@ static void set_login_hint(HWND dlg,const wchar_t *text) {
         ShowWindow(hint,SW_SHOWNA);
     }
     SetWindowTextW(hint,text);
+}
+
+// Ticking the sound box also silences the other computer: say so while it is ticked.
+static void show_sound_note(HWND dlg) {
+    if(IsDlgButtonChecked(dlg,IDC_AUDIO)==BST_CHECKED){set_login_hint(dlg,rdp_text(Rdp_SoundMovesHere));return;}
+    HWND hint=GetDlgItem(dlg,IDC_HINT);
+    wchar_t text[256];GetWindowTextW(hint,text,ARRAYSIZE(text));
+    if(wcscmp(text,rdp_text(Rdp_SoundMovesHere)))return;
+    SetWindowTextW(hint,L"");
+    ShowWindow(hint,SW_HIDE);
+    shift_login_footer(dlg,-19);
 }
 
 static void invalid_port(HWND dlg) {
@@ -439,18 +518,23 @@ static void rounded_box(HDC dc,RECT r,COLORREF fill,COLORREF edge,int radius){
 static void login_gradient(HDC dc,RECT rect,COLORREF start,COLORREF end) {
     int w=rect.right-rect.left,h=rect.bottom-rect.top;
     if(w<=0 || h<=0)return;
-    DWORD *pixels=malloc((size_t)w*h*sizeof(*pixels));
+    // Every control paints this whole surface behind itself: work out only the part it shows.
+    RECT clip,part;
+    if(GetClipBox(dc,&clip)==ERROR)clip=rect;
+    if(!IntersectRect(&part,&rect,&clip))return;
+    int pw=part.right-part.left,ph=part.bottom-part.top,left=part.left-rect.left,top=part.top-rect.top;
+    DWORD *pixels=malloc((size_t)pw*ph*sizeof(*pixels));
     if(!pixels){SetDCBrushColor(dc,start);FillRect(dc,&rect,GetStockObject(DC_BRUSH));return;}
-    for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+    for(int y=top;y<top+ph;y++)for(int x=left;x<left+pw;x++){
         double t=0.65*(double)x/max(1,w-1)+0.35*(double)y/max(1,h-1);
         DWORD r=GetRValue(start)+t*((int)GetRValue(end)-GetRValue(start));
         DWORD g=GetGValue(start)+t*((int)GetGValue(end)-GetGValue(start));
         DWORD b=GetBValue(start)+t*((int)GetBValue(end)-GetBValue(start));
-        pixels[(size_t)y*w+x]=(r<<16)|(g<<8)|b;
+        pixels[(size_t)(y-top)*pw+(x-left)]=(r<<16)|(g<<8)|b;
     }
     BITMAPINFO info={0};
-    info.bmiHeader=(BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
-    SetDIBitsToDevice(dc,rect.left,rect.top,w,h,0,0,0,h,pixels,&info,DIB_RGB_COLORS);
+    info.bmiHeader=(BITMAPINFOHEADER){sizeof(BITMAPINFOHEADER),pw,-ph,1,32,BI_RGB};
+    SetDIBitsToDevice(dc,part.left,part.top,pw,ph,0,0,0,ph,pixels,&info,DIB_RGB_COLORS);
     free(pixels);
 }
 
@@ -474,7 +558,9 @@ static void round_login_window(HWND dlg) {
 
 static void paint_login_surface(HDC dc,HWND dlg) {
     RECT body;GetClientRect(dlg,&body);
-    RECT header={0,0,236,57}, card={14,60,222,125};
+    // Only the SSH login has a port row; the others connect to the port they are told.
+    BOOL portRow=sshLogin&&!macLogin;
+    RECT header={0,0,236,57}, card={14,60,222,portRow?125:105};
     MapDialogRect(dlg,&header);MapDialogRect(dlg,&card);
     header.right=body.right;
     login_gradient(dc,body,RGB(248,251,255),RGB(240,245,251));
@@ -482,7 +568,7 @@ static void paint_login_surface(HDC dc,HWND dlg) {
     int dpi=GetDpiForWindow(dlg),radius=MulDiv(18,dpi,96);
     rounded_box(dc,card,field,RGB(226,232,240),radius);
     const int ids[]={IDC_ACCOUNT,IDC_PASSWORD,IDC_PORT};
-    for(unsigned i=0;i<ARRAYSIZE(ids);i++){
+    for(unsigned i=0;i<(portRow?ARRAYSIZE(ids):2u);i++){
         RECT r;GetWindowRect(GetDlgItem(dlg,ids[i]),&r);MapWindowPoints(NULL,dlg,(POINT*)&r,2);
         InflateRect(&r,MulDiv(4,dpi,96),MulDiv(3,dpi,96));
         rounded_box(dc,r,field,GetFocus()==GetDlgItem(dlg,ids[i])?RGB(115,149,207):RGB(220,228,239),MulDiv(12,dpi,96));
@@ -544,6 +630,8 @@ static BOOL read_credentials(HWND dlg){
 static void enable_login(BOOL enabled) {
     const int ids[]={IDC_ACCOUNT,IDC_PASSWORD,IDC_FILES,IDC_AUDIO,IDC_REMEMBER,IDC_FORGET,IDC_PORT,IDOK};
     for(unsigned i=0;i<ARRAYSIZE(ids);i++)EnableWindow(GetDlgItem(loginWindow,ids[i]),enabled);
+    // Once the shell has taken the submission over, this window stays with that way.
+    EnableWindow(GetDlgItem(loginWindow,IDC_MODE),enabled && !nativeHandedOff);
     InvalidateRect(loginWindow,NULL,FALSE);
 }
 static void login_failed(unsigned code) {
@@ -638,6 +726,64 @@ static void cancel_login(void) {
 
 #include "windows_ssh_login.h"
 
+// The high frame rate session: the account goes to the shell the way a Mac login does, and the
+// password it ends up with is kept here, in the same place as for the RDP session.
+static void native_submit(HWND dlg) {
+    if(!read_credentials(dlg))return;
+    report_login_display(dlg);
+    SetDlgItemTextW(dlg,IDC_PASSWORD,L"");
+    set_login_hint(dlg,rdp_text(Rdp_Connecting));
+    connecting=TRUE;nativeHandedOff=TRUE;enable_login(FALSE);
+    fputs("ssh-connect ",stdout);ssh_hex(accountLabel);
+    fprintf(stdout," %u 0 0 ",(unsigned)rdpPort);
+    ssh_hex(password);
+    if(playRemoteAudio)fputs(" audio=1",stdout);
+    if(clipboardFilesEnabled)fputs(" files=1",stdout);
+    fputc('\n',stdout);
+    if(fflush(stdout)){connecting=FALSE;enable_login(TRUE);set_login_hint(dlg,rdp_text(Rdp_ConnectFailed));return;}
+    HANDLE worker=CreateThread(NULL,0,ssh_read_result,dlg,0,NULL);
+    if(worker)CloseHandle(worker);else cancel_login();
+}
+
+static void native_result(HWND dlg,unsigned result) {
+    connecting=FALSE;
+    if(result==SSH_DONE){
+        if(rememberPassword && !usedSavedPassword && credentialTarget[0] && password[0]){
+            CREDENTIALW credential={0};
+            credential.Type=CRED_TYPE_GENERIC;credential.TargetName=credentialTarget;
+            credential.CredentialBlob=(BYTE *)password;credential.CredentialBlobSize=(DWORD)strlen(password);
+            credential.Persist=CRED_PERSIST_LOCAL_MACHINE;
+            if(!CredWriteW(&credential,0))fprintf(stderr,"RDP credential store failed (%lu)\n",GetLastError());
+        }
+        SecureZeroMemory(password,sizeof(password));
+        cancel_login();return;
+    }
+    if(result==SSH_BUSY){
+        // Another computer has the only high frame rate session. The shell did not take this
+        // window over, so the other way in is still open, and nothing has to be typed again.
+        nativeHandedOff=FALSE;
+        if(!usedSavedPassword){
+            wchar_t typed[CREDUI_MAX_PASSWORD_LENGTH+1];
+            if(MultiByteToWideChar(CP_UTF8,0,password,-1,typed,ARRAYSIZE(typed)))SetDlgItemTextW(dlg,IDC_PASSWORD,typed);
+            SecureZeroMemory(typed,sizeof(typed));
+        }
+        SecureZeroMemory(password,sizeof(password));
+        enable_login(TRUE);
+        set_login_hint(dlg,rdp_text(Rdp_FrameBusy));
+        SetForegroundWindow(dlg);
+        SetFocus(GetDlgItem(dlg,IDC_MODE));
+        return;
+    }
+    SecureZeroMemory(password,sizeof(password));
+    BOOL rejected=result==SSH_AUTH;
+    if(rejected && usedSavedPassword)CredDeleteW(credentialTarget,CRED_TYPE_GENERIC,0);
+    enable_login(TRUE);
+    login_refresh_password_hint(dlg);
+    set_login_hint(dlg,rdp_text(rejected?(usedSavedPassword?Rdp_SavedRejected:Rdp_LoginFailed):Rdp_ConnectFailed));
+    SetForegroundWindow(dlg);
+    SetFocus(GetDlgItem(dlg,IDC_PASSWORD));
+}
+
 static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
     switch(m){
     case WM_INITDIALOG:{
@@ -650,6 +796,12 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
             {IDC_PORT_LABEL,Rdp_Port}
         };
         for(size_t i=0;i<ARRAYSIZE(labels);i++)SetDlgItemTextW(dlg,labels[i].control,rdp_text_in(locale,labels[i].message));
+        wchar_t option[8];
+        DWORD set=GetEnvironmentVariableW(L"CALABI_LOGIN_NATIVE",option,ARRAYSIZE(option));
+        nativeHandedOff=FALSE;
+        nativeOffered=!sshLogin && set==1 && option[0]==L'1';
+        set=GetEnvironmentVariableW(L"CALABI_LOGIN_MODE",option,ARRAYSIZE(option));
+        nativeMode=nativeOffered && set && set<ARRAYSIZE(option) && !wcscmp(option,L"native");
         layout_login_fields(dlg);
         layout_login_buttons(dlg);
         CheckDlgButton(dlg,IDC_FILES,BST_CHECKED);
@@ -659,7 +811,7 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
         wchar_t caption[128];swprintf(caption,ARRAYSIZE(caption),L"Calabi · %ls",rdp_text_in(locale,Rdp_Login));
         SetWindowTextW(dlg,caption);
         DWORD n=GetEnvironmentVariableW(L"CALABI_RDP_NAME",name,ARRAYSIZE(name));
-        SetDlgItemTextW(dlg,IDC_DEVICE,n && n<ARRAYSIZE(name) && wcscmp(name,target)?name:sshLogin?L"Linux":rdp_text(Rdp_Device));
+        SetDlgItemTextW(dlg,IDC_DEVICE,n && n<ARRAYSIZE(name) && wcscmp(name,target)?name:macLogin?L"Mac":sshLogin?L"Linux":rdp_text(Rdp_Device));
         SetDlgItemTextW(dlg,IDC_ADDRESS,target);
         SendDlgItemMessageW(dlg,IDC_ACCOUNT,0x1501,TRUE,(LPARAM)rdp_text(Rdp_AccountPlaceholder));
         SendDlgItemMessageW(dlg,IDC_PASSWORD,0x1501,TRUE,(LPARAM)rdp_text(Rdp_PasswordPlaceholder));
@@ -681,7 +833,23 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
             DWORD length=GetEnvironmentVariableW(L"CALABI_RDP_ACCOUNT_HINT",previous,ARRAYSIZE(previous));
             if(length && length<ARRAYSIZE(previous))SetDlgItemTextW(dlg,IDC_ACCOUNT,previous);
         }
+        if(macLogin && !credentialKey[0]){
+            // The Mac login keeps no password, but remembers which account was used.
+            wchar_t previous[CREDUI_MAX_USERNAME_LENGTH+1];
+            DWORD length=GetEnvironmentVariableW(L"CALABI_RDP_ACCOUNT_HINT",previous,ARRAYSIZE(previous));
+            if(length && length<ARRAYSIZE(previous))SetDlgItemTextW(dlg,IDC_ACCOUNT,previous);
+        }
         if(sshLogin)ssh_initialize(dlg);
+        else{
+            // No port row: the card ends under the password, and everything below moves up.
+            ShowWindow(GetDlgItem(dlg,IDC_PORT_LABEL),SW_HIDE);ShowWindow(GetDlgItem(dlg,IDC_PORT),SW_HIDE);
+            shift_login_footer(dlg,-20);
+            HWND status=GetDlgItem(dlg,IDC_HINT);
+            RECT r;GetWindowRect(status,&r);MapWindowPoints(NULL,dlg,(POINT*)&r,2);
+            RECT top={0,106,0,0};MapDialogRect(dlg,&top);
+            SetWindowPos(status,NULL,r.left,top.top,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+            if(nativeOffered)show_mode_hint(dlg);
+        }
         login_refresh_password_hint(dlg);
         LOGFONTW font={0};
         if(GetObjectW((HFONT)SendDlgItemMessageW(dlg,IDC_DEVICE,WM_GETFONT,0,0),sizeof(font),&font)){
@@ -743,6 +911,7 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
         if(id==IDC_BRAND)text=RGB(193,206,221);
         if(id==IDC_ADDRESS)text=RGB(181,198,217);
         if(id==IDC_HINT)text=RGB(159,69,44);
+        if(id==IDC_MODE_HINT)text=RGB(95,109,128);
         if(id==IDC_ACCOUNT_LABEL||id==IDC_PASSWORD_LABEL||id==IDC_PORT_LABEL)text=RGB(95,109,128);
         SetTextColor((HDC)wp,text);
         if(edit){SetBkColor((HDC)wp,field);return (INT_PTR)fieldBrush;}
@@ -764,7 +933,7 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
     case WM_NCDESTROY:login_frame_destroy(dlg);break;
     case WM_DRAWITEM:{
         const DRAWITEMSTRUCT *item=(const DRAWITEMSTRUCT *)lp;
-        BOOL primary=item->CtlID==IDOK,dismiss=item->CtlID==IDC_DISMISS,pressed=(item->itemState&ODS_SELECTED)!=0;
+        BOOL primary=item->CtlID==IDOK||item->CtlID==IDC_MODE,dismiss=item->CtlID==IDC_DISMISS,pressed=(item->itemState&ODS_SELECTED)!=0;
         RECT r=item->rcItem;
         paint_login_parent(item->hDC,dlg,item->hwndItem);
         if(primary){
@@ -777,7 +946,9 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
         SetBkMode(item->hDC,TRANSPARENT);
         wchar_t label[64]={0};
         GetWindowTextW(item->hwndItem,label,ARRAYSIZE(label));
-        const wchar_t *text=primary?(connecting?rdp_text(Rdp_Connecting):rdp_text(Rdp_Connect)):dismiss?L"×":label;
+        const wchar_t *text=item->CtlID==IDC_MODE?L"▾":
+            primary?(connecting?rdp_text(Rdp_Connecting):
+                rdp_text(!nativeOffered?Rdp_Connect:nativeMode?Rdp_FrameConnect:Rdp_OfficeConnect)):dismiss?L"×":label;
         DrawTextW(item->hDC,text,-1,&r,(primary||dismiss||item->CtlID==IDCANCEL?DT_CENTER:DT_LEFT)|DT_VCENTER|DT_SINGLELINE);
         if((item->itemState & (ODS_FOCUS|ODS_NOFOCUSRECT)) == ODS_FOCUS){
             // Follow Windows keyboard cues without flashing an XOR rectangle on click.
@@ -789,6 +960,17 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
         }
         return TRUE;
     }
+    case MSG_RDP_SWITCH:
+        if(!checkingSwitch) return TRUE;
+        checkingSwitch=connecting=FALSE;
+        enable_login(TRUE);
+        if(wp){
+            wchar_t hint[1024];
+            swprintf(hint,ARRAYSIZE(hint),L"%ls%ls%ls",rdp_text(Rdp_OfficeDisabledHelp),
+                nativeOffered?L"\n\n":L"",nativeOffered?rdp_text(Rdp_OfficeAlternative):L"");
+            MessageBoxW(dlg,hint,rdp_text(Rdp_OfficeDisabled),MB_OK|MB_ICONINFORMATION);
+        } else if(read_credentials(dlg))start_connection(dlg);
+        return TRUE;
     case WM_COMMAND:
         if(HIWORD(wp)==EN_CHANGE && (LOWORD(wp)==IDC_ACCOUNT || LOWORD(wp)==IDC_PORT)){
             login_refresh_password_hint(dlg);return TRUE;
@@ -797,10 +979,20 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
         if(LOWORD(wp)==IDOK){
             if(!connecting){
                 if(sshLogin)ssh_submit(dlg);
-                else if(read_credentials(dlg))start_connection(dlg);
+                else if(nativeMode)native_submit(dlg);
+                else if(rdp_check_switch()){
+                    switchPort=login_port(dlg);
+                    checkingSwitch=connecting=TRUE;
+                    enable_login(FALSE);
+                    HANDLE worker=CreateThread(NULL,0,check_rdp_switch,dlg,0,NULL);
+                    if(worker)CloseHandle(worker);
+                    else SendMessageW(dlg,MSG_RDP_SWITCH,FALSE,0);
+                } else if(read_credentials(dlg))start_connection(dlg);
             }
             return TRUE;
         }
+        if(LOWORD(wp)==IDC_AUDIO && HIWORD(wp)==BN_CLICKED && !connecting){show_sound_note(dlg);return TRUE;}
+        if(LOWORD(wp)==IDC_MODE && !connecting && !nativeHandedOff){choose_login_mode(dlg);return TRUE;}
         if(LOWORD(wp)==IDC_FORGET && !connecting){
             wchar_t account[CREDUI_MAX_USERNAME_LENGTH+1],target[1024];
             GetDlgItemTextW(dlg,IDC_ACCOUNT,account,ARRAYSIZE(account));
@@ -817,6 +1009,7 @@ static INT_PTR CALLBACK login_proc(HWND dlg,UINT m,WPARAM wp,LPARAM lp){
     case WM_CLOSE:cancel_login();return TRUE;
     case MSG_SSH_RESULT:
         if(sshLogin){ssh_result(dlg,(unsigned)wp);return TRUE;}
+        if(nativeHandedOff){native_result(dlg,(unsigned)wp);return TRUE;}
         break;
     }
     return FALSE;
@@ -832,7 +1025,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE prev,PWSTR args,int show) {
         static const uint8_t cert[]="-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----";
         return probe_verify_leaf(cert,sizeof(cert)-1,PROBE_RDP_DEFAULT_PORT)?0:1;
     }
-    sshLogin=!wcscmp(args,L"--ssh-login");
+    macLogin=!wcscmp(args,L"--mac-login");
+    sshLogin=macLogin||!wcscmp(args,L"--ssh-login");
     wchar_t target[32],title[128];
     DWORD size=GetEnvironmentVariableW(L"CALABI_P0_PEER",target,ARRAYSIZE(target));
     if(!size||size>=ARRAYSIZE(target)||(!sshLogin && !GetEnvironmentVariableA("CALABI_RDP_LOCAL",NULL,0))||

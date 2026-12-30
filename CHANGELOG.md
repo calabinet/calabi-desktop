@@ -1,5 +1,22 @@
 # Changelog
 
+## 3.8.0 — Unreleased
+
+- **Fixed** — The local console showed its log, which contained the generated unlock secret, to other machines without asking for it. This concerned only computers where `CALABI_STATUS_ADDR` makes the console reachable from other machines; the default is not affected.
+- **Added** — Remote control of your own Mac from Windows and macOS, with nobody at the Mac: a cover hides its screens and local input is blocked while you work, and it locks when the session ends. It is off until the owner turns it on at that Mac and grants screen recording and accessibility access. Needs macOS 12.3 or later on the controlled Mac.
+- **Added** — A high frame rate connection to your own Windows computers, next to the existing remote desktop connection, with hardware video encoding and no need for a Windows edition that accepts remote desktop. It is off until turned on at that computer.
+- **Added** — Both carry sound, the clipboard and copied files, and sign in from the lock screen.
+- **Added** — Display scaling and fixed resolutions for remote desktop sessions. The high frame rate connection can change the resolution and scaling of the controlled computer's own screen and puts them back afterwards.
+- **Added** — A remote control session notices a lost network within about 10 seconds and reconnects by itself, also while the controlled computer updates Calabi.
+- **Added** — The app says so before you enter a password when Remote Desktop is turned off on the other Windows computer. That computer needs desktop 3.8.0 or core 2.16.0.
+- **Changed** — The remote workspace has one bar at the side for switching sessions, display settings, full screen and minimizing. It can be tucked away at the edge of the screen.
+- **Fixed** — Devices on the same local network return to the direct local path instead of staying on a route over the internet.
+- **Fixed** — Switching organizations registers the device again by itself, and the app no longer stays on its loading page when the background service starts slowly.
+- **Fixed** — The file receiving panel follows the language of the app.
+- **Changed** — Bundles Calabi core 2.16.0.
+
+Install over the existing application to retain identity, credentials and preferences. Windows x64 and macOS universal packages share this version.
+
 ## 3.7.0 — 2026-12-10
 
 - **Changed** — Windows and macOS remote desktop sessions use double-buffered shared memory for local frame transport and updated native presentation.

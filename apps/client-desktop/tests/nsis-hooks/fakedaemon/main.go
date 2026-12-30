@@ -43,7 +43,7 @@ func main() {
 			os.Exit(5)
 		}
 		fmt.Println("restart permission configured")
-	case args == "desktop-idle", args == "daemon-idle", args == "mesh files --stdio", args == "mesh files --background":
+	case args == "desktop-idle", args == "daemon-idle", args == "mesh files --stdio", args == "mesh files --background", args == "--finish-restore", args == "--pipe x":
 		time.Sleep(2 * time.Minute)
 	case args == "test-file-agent Register", args == "test-file-agent Remove":
 		fmt.Println("fake file agent task configured")

@@ -1,0 +1,7 @@
+expect hello
+send arm
+expect armed 5
+pinging 3
+send disarm
+expect disarmed 3
+expect-eof 3

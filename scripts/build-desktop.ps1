@@ -1,4 +1,4 @@
-# build-desktop.ps1 -- Windows release pipeline for the Calabi desktop shell.
+﻿# build-desktop.ps1 -- Windows release pipeline for the Calabi desktop shell.
 #
 # Mirrors scripts/build-desktop.sh: build the SPA, build the daemon
 # binary, copy it into apps/client-desktop/, then `cargo tauri build`
@@ -37,6 +37,9 @@
 [CmdletBinding()]
 param(
     [switch]$SkipSpa,
+    # Explicit test builds never update the production staging directory.
+    [switch]$BuildTestVdd,
+    [string]$VddPackage = $env:CALABI_VDD_PACKAGE,
     [string]$Target = "",
     # Release bake (mirrors scripts/package-release-client.sh). When -EdgeCa is
     # given (or $env:EDGE_CA is set) the bundled daemon is built as a RELEASE
@@ -67,11 +70,34 @@ if (-not (Test-CalabiBuildLease)) {
     & (Join-Path $PSScriptRoot 'dev/build.ps1') __script $PSCommandPath $PSBoundParameters
     exit $LASTEXITCODE
 }
+if ($BuildTestVdd -and $VddPackage) { throw 'Choose -BuildTestVdd or -VddPackage, not both.' }
+if ($BuildTestVdd -or $VddPackage) {
+    if ($Target -or $env:CARGO_BUILD_TARGET -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+        throw 'The Calabi IDD package requires a native x64 build.'
+    }
+    if ($VddPackage) { $VddPackage = (Resolve-Path -LiteralPath $VddPackage).ProviderPath }
+}
 $Root = (Resolve-Path "$PSScriptRoot\..").Path
 Set-Location $Root
+# Stay on the guarded build volume; some Windows environments restrict tools'
+# access to the ancestors of the system TEMP directory.
+$BuildParent = Join-Path $Root 'dist'
+$BuildRoot = Join-Path $BuildParent "calabi-desktop-$([guid]::NewGuid().ToString('N'))"
+$previousGoWork = $env:GOWORK
+try {
+& python (Join-Path $Root 'scripts/dev/desktop-build-tree.py') --root $Root --destination $BuildRoot
+if ($LASTEXITCODE -ne 0) { throw 'Cannot prepare isolated desktop build tree' }
+$env:GOWORK = Join-Path $BuildRoot 'go.work'
 
 if ($EdgeCa -and ($Target -or $env:CARGO_BUILD_TARGET -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64')) {
     throw 'The official Windows installer requires a native x64 build with no Cargo target override.'
+}
+
+if ($BuildTestVdd -or $VddPackage) {
+    $tauriRoot = Join-Path $BuildRoot 'apps/client-desktop/src-tauri'
+    & (Join-Path $BuildRoot 'tools/win-virtual-display/scripts/stage-desktop.ps1') -TauriRoot $tauriRoot -Package $VddPackage -TestDriver:$BuildTestVdd
+} else {
+    Write-Warning 'No IDD bundled. Use -VddPackage for a signed driver or -BuildTestVdd for a lab build.'
 }
 
 $sourceRecord = Join-Path $Root 'product-build.json'
@@ -81,10 +107,13 @@ if (Test-Path $sourceRecord) {
 }
 Write-Host "==> 1/4 SPA build"
 if (-not $SkipSpa) {
-    Push-Location apps\client\internal\status\ui
-    npm ci --no-audit --no-fund
-    npm run build
-    Pop-Location
+    Push-Location (Join-Path $BuildRoot 'apps/client/internal/status/ui')
+    try {
+        npm ci --no-audit --no-fund
+        if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
+        npm run build
+        if ($LASTEXITCODE -ne 0) { throw 'SPA build failed' }
+    } finally { Pop-Location }
 } else {
     Write-Host "    (skipped via -SkipSpa)"
 }
@@ -105,8 +134,8 @@ if (-not (Test-Path "bin")) {
 # desktop app runs a daemon that points at localhost (defaultBFFConsole) with the
 # committed DEV edge CA. Mirror scripts/package-release-client.sh's bake when an
 # edge CA is provided; otherwise warn loudly that this is a dev daemon.
-$Version = (Get-Content apps/client-desktop/VERSION -Raw).Trim()
-$CoreVersion = (Get-Content VERSION -Raw).Trim()
+$Version = (Get-Content (Join-Path $BuildRoot 'apps/client-desktop/VERSION') -Raw).Trim()
+$CoreVersion = (Get-Content (Join-Path $BuildRoot 'VERSION') -Raw).Trim()
 $env:CALABI_BUNDLED_CORE_VERSION = $CoreVersion
 $env:CALABI_BUNDLED_CORE_COMMIT = (& python (Join-Path $Root 'scripts/products/product.py') core-commit desktop).Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve actual bundled core source' }
@@ -116,13 +145,13 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot resolve actual bundled core source' }
 # the bundle ships a stale version even though the daemon inside is $Version
 # (mismatched installer, and a red-line collision if it reuses a published
 # version). Cargo.toml's package version is kept aligned too. Idempotent; the
-# edits are real (committed with the release), not reverted like the edge-CA.
+# edits are confined to the private build tree.
 # Use ReadAllText/WriteAllText with UTF-8 (no BOM) so PS 5.1 doesn't inject a
-# BOM / rewrite line endings into the tracked JSON/TOML.
+# BOM / rewrite line endings into the copied JSON/TOML.
 if ($Version -and $Version -ne "dev") {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $tauriConf = (Resolve-Path "apps\client-desktop\src-tauri\tauri.conf.json").Path
-    $cargoToml = (Resolve-Path "apps\client-desktop\src-tauri\Cargo.toml").Path
+    $tauriConf = Join-Path $BuildRoot 'apps/client-desktop/src-tauri/tauri.conf.json'
+    $cargoToml = Join-Path $BuildRoot 'apps/client-desktop/src-tauri/Cargo.toml'
     # tauri.conf.json has exactly one top-level "version" key.
     $conf = [System.IO.File]::ReadAllText($tauriConf)
     $conf = $conf -replace '("version"\s*:\s*")[^"]*(")', "`${1}$Version`${2}"
@@ -134,7 +163,7 @@ if ($Version -and $Version -ne "dev") {
     [System.IO.File]::WriteAllText($cargoToml, $toml, $utf8NoBom)
     Write-Host "    synced desktop bundle version -> $Version (tauri.conf.json + Cargo.toml)"
 }
-$embedCa = "apps\client\internal\transport\certs\edge-ca.pem"
+$embedCa = Join-Path $BuildRoot 'apps/client/internal/transport/certs/edge-ca.pem'
 $release = [bool]$EdgeCa
 
 if ($release) {
@@ -153,7 +182,6 @@ if ($release) {
     }
     Write-Host "    RELEASE daemon: core=$CoreVersion desktop=$Version  bff=$BffConsole  console=$ConsoleWeb"
     Write-Host "    embedding edge CA: $EdgeCa"
-    $caBeforeBuild = [IO.File]::ReadAllBytes((Resolve-Path $embedCa))
     Copy-Item -Force $EdgeCa $embedCa
 } else {
     Write-Warning "no -EdgeCa / `$env:EDGE_CA — building a DEV daemon (version=dev, bff=localhost, DEV edge CA). NOT for production. For a release: `$env:EDGE_CA='deploy\compose\data\edge-certs\ca.crt'; scripts\build-desktop.ps1"
@@ -161,28 +189,18 @@ if ($release) {
 
 # Desktop installers compile their pinned core with independent product metadata.
 # A plain core archive has no desktop product version and cannot be reused here.
-$stagedFromRelease = $false
+Push-Location (Join-Path $BuildRoot 'apps/client')
 try {
-    # A desktop daemon carries its product version as well as its core version.
-    # Core release archives intentionally do not carry that desktop build metadata.
-    if (-not $stagedFromRelease) {
-        Push-Location apps\client
-        if ($release) {
-            $env:CGO_ENABLED = "0"
-            go build -trimpath -buildvcs=false "-ldflags=-s -w -X main.version=$CoreVersion -X main.desktopProductVersion=$Version -X main.defaultBFFConsole=$BffConsole -X main.defaultConsoleWeb=$ConsoleWeb -X main.defaultServer=$EdgeDefault" -o ..\..\bin\calabi.exe .\cmd\calabi
-        } else {
-            go build -o ..\..\bin\calabi.exe .\cmd\calabi
-        }
-        # Native exit codes don't trip $ErrorActionPreference='Stop'. Without this
-        # a failed compile leaves the PREVIOUS bin\calabi.exe in place and the
-        # script happily bakes that stale daemon into the installer.
-        if ($LASTEXITCODE -ne 0) { throw "go build FAILED (exit $LASTEXITCODE) -- bin\calabi.exe would be stale" }
-        Pop-Location
+    if ($release) {
+        $env:CGO_ENABLED = "0"
+        go build -trimpath -buildvcs=false "-ldflags=-s -w -X main.version=$CoreVersion -X main.desktopProductVersion=$Version -X main.defaultBFFConsole=$BffConsole -X main.defaultConsoleWeb=$ConsoleWeb -X main.defaultServer=$EdgeDefault" -o (Join-Path $Root 'bin/calabi.exe') .\cmd\calabi
+    } else {
+        go build -buildvcs=false -o (Join-Path $Root 'bin/calabi.exe') .\cmd\calabi
     }
+    # A failed compile must not continue with the previous daemon binary.
+    if ($LASTEXITCODE -ne 0) { throw "go build FAILED (exit $LASTEXITCODE) -- bin\calabi.exe would be stale" }
 } finally {
-    # Always restore the committed dev CA placeholder so the working tree is
-    # never left holding a production cert (mirrors the .sh trap).
-    if ($release) { [IO.File]::WriteAllBytes((Join-Path $Root $embedCa), $caBeforeBuild) }
+    Pop-Location
 }
 Write-Host "    wrote bin\calabi.exe (canonical)"
 
@@ -197,17 +215,39 @@ if (-not (Test-Path $tauriBinDir)) {
 Copy-Item -Force "bin\calabi.exe" "$tauriBinDir\calabi.exe"
 Write-Host "    copied to $tauriBinDir\calabi.exe (tauri sibling fallback)"
 
-# Stage the daemon where build.rs bakes it INTO the exe (include_bytes!):
-# at compile time build.rs copies binaries\calabi.exe into the binary, and at
-# runtime the supervisor extracts it (see src-tauri/src/daemon.rs). This is what
-# makes calabi-desktop.exe self-contained — the exe itself carries the daemon,
-# no sidecar file. Must be staged BEFORE cargo tauri build so build.rs sees it.
-$embedDir = "apps\client-desktop\src-tauri\binaries"
+# Stage the daemon in the private Tauri resource directory before bundling.
+# The NSIS installer delivers it as the machine-wide service executable.
+$embedDir = Join-Path $BuildRoot 'apps/client-desktop/src-tauri/binaries'
 if (-not (Test-Path $embedDir)) {
     New-Item -ItemType Directory -Force -Path $embedDir | Out-Null
 }
 Copy-Item -Force "bin\calabi.exe" "$embedDir\calabi.exe"
-Write-Host "    staged to $embedDir\calabi.exe (baked into calabi-desktop.exe)"
+Write-Host "    staged to $embedDir\calabi.exe (NSIS resource)"
+
+Write-Host "==> 2b/4 calabi-win-remote-host build"
+$winAgentArgs = @('build', '--release', '--manifest-path', (Join-Path $BuildRoot 'tools/win-remote-agent/Cargo.toml'))
+if ($Target) { $winAgentArgs += @('--target', $Target) }
+& cargo @winAgentArgs
+if ($LASTEXITCODE -ne 0) { throw "calabi-win-remote-host cargo build FAILED (exit $LASTEXITCODE)" }
+$agentTargetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "tools\win-remote-agent\target" }
+$agentBuilt = if ($Target) {
+    Join-Path $agentTargetRoot "$Target\release\calabi-win-remote-host.exe"
+} else {
+    Join-Path $agentTargetRoot "release\calabi-win-remote-host.exe"
+}
+if (-not (Test-Path $agentBuilt)) {
+    throw "Expected calabi-win-remote-host.exe not found after build: $agentBuilt"
+}
+# The guarded build uses the Tauri target directory for Cargo. In a native
+# build the agent is already in the sibling location, so do not copy it onto itself.
+$agentSource = (Resolve-Path -LiteralPath $agentBuilt).ProviderPath
+$agentSibling = Join-Path (Resolve-Path -LiteralPath $tauriBinDir).ProviderPath 'calabi-win-remote-host.exe'
+Copy-Item -Force -LiteralPath $agentSource -Destination "bin\calabi-win-remote-host.exe"
+if ($agentSource -ne $agentSibling) {
+    Copy-Item -Force -LiteralPath $agentSource -Destination $agentSibling
+}
+Copy-Item -Force -LiteralPath $agentSource -Destination "$embedDir\calabi-win-remote-host.exe"
+Write-Host "    staged calabi-win-remote-host.exe -> bin\, $tauriBinDir\, and $embedDir\"
 
 # Tauri-build refuses to compile without icons/icon.ico (Win RC step).
 # Auto-generate the placeholder set the first time. Subsequent builds
@@ -217,9 +257,9 @@ Write-Host "    staged to $embedDir\calabi.exe (baked into calabi-desktop.exe)"
 # Invoked via the & call operator so it works under both Windows
 # PowerShell 5.1 (powershell.exe) and PowerShell 7+ (pwsh.exe). The
 # previous version assumed pwsh was on PATH.
-if (-not (Test-Path "apps\client-desktop\src-tauri\icons\icon.ico")) {
+if (-not (Test-Path (Join-Path $BuildRoot 'apps/client-desktop/src-tauri/icons/icon.ico'))) {
     Write-Host "==> Icons missing -- running gen-desktop-icons.ps1"
-    & (Join-Path $PSScriptRoot "gen-desktop-icons.ps1")
+    & (Join-Path $BuildRoot 'scripts/gen-desktop-icons.ps1')
     if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne $null) {
         throw "gen-desktop-icons.ps1 exited $LASTEXITCODE"
     }
@@ -230,27 +270,17 @@ if (-not (Test-Path "apps\client-desktop\src-tauri\icons\icon.ico")) {
 #
 # Tauri signs the app exe AND both installers when bundle.windows.
 # certificateThumbprint is set, invoking signtool from the Windows SDK itself —
-# so we inject the thumbprint into tauri.conf.json for the duration of the build
-# and ALWAYS put the file back (same swap/restore discipline as the edge CA).
-# A thumbprint is machine- and cert-specific: it must never land in the tracked
-# config.
-#
-# Restore writes back the exact pre-injection TEXT rather than `git checkout` —
-# the version sync earlier in this script edits the same file and those edits are
-# meant to survive (they get committed with the release); checking out would
-# revert the version bump too.
+# so inject the thumbprint into the private Tauri configuration.
 # ---------------------------------------------------------------------------
-$signConf   = (Resolve-Path "apps\client-desktop\src-tauri\tauri.conf.json").Path
+$signConf   = Join-Path $BuildRoot 'apps/client-desktop/src-tauri/tauri.conf.json'
 $signUtf8   = New-Object System.Text.UTF8Encoding($false)
-$confBeforeSign = $null
 $thumb = $env:CALABI_SIGNING_THUMBPRINT
 if ($thumb) {
     # certmgr / the cert dialog copy thumbprints with spaces (and sometimes a
     # leading U+200E); signtool wants bare hex.
     $thumb = ($thumb -replace '[^0-9A-Fa-f]', '')
     $tsUrl = if ($env:CALABI_SIGNING_TIMESTAMP_URL) { $env:CALABI_SIGNING_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
-    $confBeforeSign = [System.IO.File]::ReadAllText($signConf)
-    $j = $confBeforeSign | ConvertFrom-Json
+    $j = [System.IO.File]::ReadAllText($signConf) | ConvertFrom-Json
     if (-not $j.bundle.PSObject.Properties['windows']) {
         $j.bundle | Add-Member -NotePropertyName windows -NotePropertyValue ([pscustomobject]@{}) -Force
     }
@@ -272,7 +302,7 @@ if ($thumb) {
 }
 
 Write-Host "==> 3/4 cargo tauri build"
-Push-Location apps\client-desktop\src-tauri
+Push-Location (Join-Path $BuildRoot 'apps/client-desktop/src-tauri')
 $rdpStage = $null
 try {
     $bundleArgs = @('build', '--bundles', 'nsis')
@@ -302,10 +332,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo tauri build FAILED (exit $LASTEXITCODE) -- refusing to stage stale installers" }
 } finally {
     Pop-Location
-    if ($confBeforeSign) {
-        [System.IO.File]::WriteAllText($signConf, $confBeforeSign, $signUtf8)
-        Write-Host "    restored tauri.conf.json (thumbprint kept out of the tracked file)"
-    }
     if ($rdpStage -and (Split-Path -Parent $rdpStage) -eq $tempRoot) {
         Remove-Item -LiteralPath $rdpStage -Recurse -Force
     }
@@ -329,7 +355,7 @@ if (Test-Path $bundleDir) {
 # upload to OSS / download.calabi.net/latest/ and verify against SHA256SUMS.
 # Only for a plain x64 build (no cross --Target); arm64/other targets are skipped.
 if (-not $Target) {
-    $dist = "dist\release-desktop"
+    $dist = if ($BuildTestVdd) { "dist\test-desktop-vdd" } else { "dist\release-desktop" }
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
     $stage = @{
         # NSIS setup.exe only (service-installing installer); MSI is no longer built.
@@ -365,14 +391,26 @@ if (-not $Target) {
     # Optional: sign the NSIS installer into a self-update manifest entry.
     # Skipped unless BOTH the signing key and the public download base are set;
     # a dev build just produces the installer.
-    if ($env:CALABI_UPDATE_PRIVKEY -and $env:CALABI_DOWNLOAD_BASE) {
+    if (-not $BuildTestVdd -and $env:CALABI_UPDATE_PRIVKEY -and $env:CALABI_DOWNLOAD_BASE) {
         $nsisStaged = Join-Path $dist "calabi-desktop-windows-x64-setup.exe"
         if (Test-Path $nsisStaged) {
             $manifest = Join-Path $dist "latest.json"
             $url = ($env:CALABI_DOWNLOAD_BASE.TrimEnd('/')) + "/calabi-desktop-windows-x64-setup.exe"
             Write-Host "==> updatekit merge (windows-x86_64 -> $manifest)"
-            go run ./scripts/updatekit merge --manifest $manifest --version $Version --platform windows-x86_64 --installer $nsisStaged --url $url --privkey $env:CALABI_UPDATE_PRIVKEY
+            go -C $BuildRoot run ./scripts/updatekit merge --manifest (Join-Path $Root $manifest) --version $Version --platform windows-x86_64 --installer (Join-Path $Root $nsisStaged) --url $url --privkey (Resolve-Path $env:CALABI_UPDATE_PRIVKEY).Path
             if ($LASTEXITCODE -ne 0) { throw "updatekit merge FAILED (exit $LASTEXITCODE)" }
         }
+    }
+}
+} finally {
+    Set-Location $Root
+    $env:GOWORK = $previousGoWork
+    # Only remove the unique build directory created directly under dist.
+    if (Test-Path -LiteralPath $BuildRoot) {
+        $resolved = (Resolve-Path -LiteralPath $BuildRoot).ProviderPath
+        if ($resolved -ne $BuildRoot -or (Split-Path -Parent $resolved) -ne $BuildParent) {
+            throw "Unexpected temporary build path: $resolved"
+        }
+        Remove-Item -LiteralPath $resolved -Recurse -Force
     }
 }

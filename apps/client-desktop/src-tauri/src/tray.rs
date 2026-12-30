@@ -113,10 +113,28 @@ pub fn tray_action(
         let height = requested.ceil().clamp(PANEL_HEIGHT.min(maximum), maximum.min(900.0));
         window.set_size(tauri::LogicalSize::new(PANEL_WIDTH, height)).map_err(|e| e.to_string())?;
         if window.is_visible().unwrap_or(false) {
-            let top = monitor.as_ref().map(|m| m.work_area().position.y).unwrap_or(position.y);
-            // Keep the bottom anchored above the tray while a label/locale changes.
-            let y = (position.y + old.height as i32 - (height * scale).round() as i32).max(top);
-            window.set_position(tauri::PhysicalPosition::new(position.x, y)).map_err(|e| e.to_string())?;
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(m) = monitor.as_ref() {
+                    let area = m.work_area();
+                    let mon_scale = m.scale_factor();
+                    let top = area.position.y as f64 / mon_scale;
+                    let max_y = (top + area.size.height as f64 / mon_scale - height - 6.0).max(top);
+                    let pos_logical = position.to_logical::<f64>(scale);
+                    if pos_logical.y > max_y {
+                        window
+                            .set_position(tauri::LogicalPosition::new(pos_logical.x, max_y))
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let top = monitor.as_ref().map(|m| m.work_area().position.y).unwrap_or(position.y);
+                // Keep the bottom anchored above the tray while a label/locale changes.
+                let y = (position.y + old.height as i32 - (height * scale).round() as i32).max(top);
+                window.set_position(tauri::PhysicalPosition::new(position.x, y)).map_err(|e| e.to_string())?;
+            }
         }
         return Ok(Value::Null);
     }
@@ -210,6 +228,7 @@ pub fn build(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 button,
                 button_state: MouseButtonState::Up,
                 position,
+                rect,
                 ..
             } = event
             {
@@ -234,28 +253,94 @@ pub fn build(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                         let _ = window.hide();
                         return;
                     }
-                    let monitor = app
-                        .monitor_from_point(position.x, position.y)
-                        .ok()
-                        .flatten()
-                        .or_else(|| app.primary_monitor().ok().flatten());
-                    if let Some(monitor) = monitor {
-                        let area = monitor.work_area();
-                        let scale = monitor.scale_factor();
-                        let width = PANEL_WIDTH * scale;
-                        let height = window.inner_size().ok()
-                            .and_then(|size| window.scale_factor().ok().map(|s| size.height as f64 / s * scale))
-                            .unwrap_or(PANEL_HEIGHT * scale);
-                        let left = area.position.x as f64;
-                        let top = area.position.y as f64;
-                        let x = (position.x - width)
-                            .max(left)
-                            .min((left + area.size.width as f64 - width).max(left));
-                        let y = (position.y - height - 8.0 * scale)
-                            .max(top)
-                            .min((top + area.size.height as f64 - height).max(top));
-                        let _ =
-                            window.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+                    #[cfg(target_os = "macos")]
+                    {
+                        // On macOS, `monitor_from_point` expects logical screen points (CoreGraphics
+                        // coordinates), while `TrayIconEvent::Click.position` and `rect` are scaled
+                        // by the status-item screen's backing scale factor. `app.cursor_position()`
+                        // is always scaled by `primary_monitor().scale_factor()`, so dividing by the
+                        // primary scale yields exact logical points even across mixed-DPI monitors.
+                        let primary_scale = app
+                            .primary_monitor()
+                            .ok()
+                            .flatten()
+                            .map(|m| m.scale_factor())
+                            .filter(|s| *s > 0.0)
+                            .unwrap_or(1.0);
+                        let cursor_logical = app
+                            .cursor_position()
+                            .ok()
+                            .map(|p| p.to_logical::<f64>(primary_scale))
+                            .unwrap_or_else(|| position.to_logical::<f64>(primary_scale));
+                        let monitor = app
+                            .monitor_from_point(cursor_logical.x, cursor_logical.y)
+                            .ok()
+                            .flatten()
+                            .or_else(|| app.primary_monitor().ok().flatten());
+                        if let Some(monitor) = monitor {
+                            let mon_scale = monitor.scale_factor();
+                            let area = monitor.work_area();
+                            let work_left = area.position.x as f64 / mon_scale;
+                            let work_top = area.position.y as f64 / mon_scale;
+                            let work_width = area.size.width as f64 / mon_scale;
+                            let work_height = area.size.height as f64 / mon_scale;
+                            let panel_height = window
+                                .inner_size()
+                                .ok()
+                                .and_then(|size| {
+                                    window.scale_factor().ok().map(|s| size.height as f64 / s)
+                                })
+                                .unwrap_or(PANEL_HEIGHT);
+                            let icon_pos = rect.position.to_logical::<f64>(mon_scale);
+                            let icon_size = rect.size.to_logical::<f64>(mon_scale);
+                            let (icon_center_x, icon_bottom_y) = if icon_size.width > 0.0
+                                && icon_size.height > 0.0
+                                && icon_pos.x >= work_left - 64.0
+                                && icon_pos.x <= work_left + work_width + 64.0
+                            {
+                                (icon_pos.x + icon_size.width * 0.5, icon_pos.y + icon_size.height)
+                            } else {
+                                (cursor_logical.x, work_top)
+                            };
+                            let (x, y) = macos_tray_panel_position(
+                                icon_center_x,
+                                icon_bottom_y,
+                                work_left,
+                                work_top,
+                                work_width,
+                                work_height,
+                                PANEL_WIDTH,
+                                panel_height,
+                            );
+                            let _ = window.set_position(tauri::LogicalPosition::new(x, y));
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = &rect;
+                        let monitor = app
+                            .monitor_from_point(position.x, position.y)
+                            .ok()
+                            .flatten()
+                            .or_else(|| app.primary_monitor().ok().flatten());
+                        if let Some(monitor) = monitor {
+                            let area = monitor.work_area();
+                            let scale = monitor.scale_factor();
+                            let width = PANEL_WIDTH * scale;
+                            let height = window.inner_size().ok()
+                                .and_then(|size| window.scale_factor().ok().map(|s| size.height as f64 / s * scale))
+                                .unwrap_or(PANEL_HEIGHT * scale);
+                            let left = area.position.x as f64;
+                            let top = area.position.y as f64;
+                            let x = (position.x - width)
+                                .max(left)
+                                .min((left + area.size.width as f64 - width).max(left));
+                            let y = (position.y - height - 8.0 * scale)
+                                .max(top)
+                                .min((top + area.size.height as f64 - height).max(top));
+                            let _ =
+                                window.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
+                        }
                     }
                     let _ = window.show();
                     let _ = window.set_focus();
@@ -521,4 +606,56 @@ pub async fn refresh(app: &AppHandle, sup: &Supervisor, health: &DaemonStatus) {
     *items.address.lock().unwrap() = ip.into();
     *items.snapshot.lock().unwrap() = serde_json::json!({"name":name,"org":org,"org_id":org_id,"fallback_name":"本机","fallback_org":"暂不可用","status":status,"ip":ip,"up":up,"mesh_action":mesh_action(&mesh),"online":online,"files":crate::files::supported()});
     update_tooltip(app);
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_tray_panel_position(
+    icon_center_x: f64,
+    icon_bottom_y: f64,
+    work_left: f64,
+    work_top: f64,
+    work_width: f64,
+    work_height: f64,
+    panel_width: f64,
+    panel_height: f64,
+) -> (f64, f64) {
+    const EDGE_MARGIN: f64 = 6.0;
+    const BAR_GAP: f64 = 4.0;
+    let min_x = work_left + EDGE_MARGIN;
+    let max_x = (work_left + work_width - panel_width - EDGE_MARGIN).max(min_x);
+    let x = (icon_center_x - panel_width * 0.5).clamp(min_x, max_x);
+    let min_y = work_top + BAR_GAP;
+    let max_y = (work_top + work_height - panel_height - EDGE_MARGIN).max(min_y);
+    let y = (icon_bottom_y + BAR_GAP).clamp(min_y, max_y);
+    (x, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::macos_tray_panel_position;
+
+    #[test]
+    fn macos_popover_centers_under_menu_bar_icon_on_primary_display() {
+        let (x, y) = macos_tray_panel_position(1533.0, 25.0, 0.0, 25.0, 1920.0, 1055.0, 276.0, 336.0);
+        assert_eq!(x, 1395.0);
+        assert_eq!(y, 29.0);
+    }
+
+    #[test]
+    fn macos_popover_clamps_inside_right_edge_and_secondary_displays() {
+        let (x_right, y_right) =
+            macos_tray_panel_position(1900.0, 25.0, 0.0, 25.0, 1920.0, 1055.0, 276.0, 336.0);
+        assert_eq!(x_right, 1638.0);
+        assert_eq!(y_right, 29.0);
+
+        let (x_sec, y_sec) =
+            macos_tray_panel_position(3400.0, 25.0, 1920.0, 25.0, 1920.0, 1055.0, 276.0, 336.0);
+        assert_eq!(x_sec, 3262.0);
+        assert_eq!(y_sec, 29.0);
+
+        let (x_left, y_left) =
+            macos_tray_panel_position(-300.0, 25.0, -1920.0, 25.0, 1920.0, 1055.0, 276.0, 336.0);
+        assert_eq!(x_left, -438.0);
+        assert_eq!(y_left, 29.0);
+    }
 }

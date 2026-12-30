@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  On-demand LaunchAgent that answers "which privacy permissions does the remote-control agent
+  have?". Only a process started in the user's session
+  can say; the daemon, running as root, starts this with `launchctl kickstart` and it reports
+  over a local socket. It never starts by itself. Installed by the pkg.
+-->
+<plist version="1.0"><dict>
+  <key>Label</key><string>net.calabi.remote-check</string>
+  <key>ProgramArguments</key><array>
+    <string>/Applications/Calabi.app/Contents/MacOS/CalabiRemoteAgent.app/Contents/MacOS/calabi-capture</string>
+    <string>--check-socket</string><string>/var/run/calabi/check.sock</string>
+  </array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ThrottleInterval</key><integer>1</integer>
+  <key>ProcessType</key><string>Interactive</string>
+</dict></plist>

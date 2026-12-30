@@ -266,6 +266,7 @@ public:
 static Files *files;
 static BatchPtr active;
 #include "shell-mesh-copy.h"
+#include "shell-mac-copy.h"
 #include "shell-delivery-progress.h"
 #include "windows_remote_menu.h"
 static HWND statusLabel,copyButton,cancelButton;
@@ -295,9 +296,10 @@ static LRESULT CALLBACK window_proc(HWND w,UINT msg,WPARAM wp,LPARAM lp) {
         cancelButton=CreateWindowW(L"BUTTON",L"取消接收",WS_CHILD|WS_VISIBLE|WS_TABSTOP,210,155,150,34,w,(HMENU)2,nullptr,nullptr);
         for(HWND child:{statusLabel,copyButton,cancelButton})SendMessageW(child,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
         SetTimer(w,1,150,nullptr);update_status();return 0;
-    case WM_TIMER:if(bridgeMode){if(meshEnabled)poll_mesh_copy(w);poll_bridge_clipboard(w);if(remoteMenuEnabled)remote_menu_refresh();}update_status();return 0;
+    case WM_TIMER:if(bridgeMode){if(meshEnabled){poll_mesh_copy(w);poll_mac_copy(w);}poll_bridge_clipboard(w);if(remoteMenuEnabled)remote_menu_refresh();}update_status();return 0;
     case WM_APP+6:{std::unique_ptr<std::string> reply((std::string*)lp);mesh_apply_state(w,*reply);return 0;}
     case WM_APP+7:{std::unique_ptr<std::string> reply((std::string*)lp);apply_delivery_progress(*reply);return 0;}
+    case WM_APP+8:{std::unique_ptr<std::string> reply((std::string*)lp);mac_apply_state(w,*reply);return 0;}
     case WM_APP+4:{
         std::unique_ptr<ResolvedPaste> resolved((ResolvedPaste*)lp);
         if(!resolved->batch && GetClipboardSequenceNumber()!=resolved->sequence)return 0;
@@ -491,7 +493,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int show) {
     if(FAILED(OleInitialize(nullptr))){stop_progress_ui();return 1;}
     WNDCLASSW cls={};cls.hInstance=instance;cls.lpfnWndProc=window_proc;cls.lpszClassName=L"CalabiShellPasteProbe";
     cls.hCursor=LoadCursor(nullptr,IDC_ARROW);cls.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&cls);
-    HWND w=CreateWindowW(cls.lpszClassName,bridgeMode?L"Calabi · 接收文件":L"Calabi · 目的端粘贴验证（独立实验）",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND w=CreateWindowW(cls.lpszClassName,bridgeMode?(std::wstring(L"Calabi · ")+rdp_text(Rdp_CopyTitle)).c_str():L"Calabi · 目的端粘贴验证（独立实验）",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,610,250,nullptr,nullptr,instance,nullptr);
     if(!w){OleUninitialize();stop_progress_ui();return 1;}bridgeWindow=w;
     if(bridgeMode)SetWindowTextW(copyButton,L"收起");else ShowWindow(w,show);

@@ -1,0 +1,5 @@
+expect hello
+send arm
+expect armed 5
+sleep 9
+expect fail 3

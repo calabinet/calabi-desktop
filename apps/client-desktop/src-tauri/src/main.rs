@@ -25,11 +25,19 @@ mod ssh;
 #[cfg(any(windows, target_os = "macos"))]
 mod remote_workspace;
 #[cfg(any(windows, target_os = "macos"))]
+mod window_aspect;
+#[cfg(any(windows, target_os = "macos"))]
 mod rdp_workspace;
 #[cfg(all(target_os = "macos", feature = "rdp-native-macos"))]
 mod macos_rdp_view;
 #[cfg(windows)]
 mod windows_rdp_view;
+#[cfg(any(windows, target_os = "macos"))]
+mod mac_login;
+#[cfg(any(windows, target_os = "macos"))]
+mod mac_files;
+#[cfg(target_os = "macos")]
+mod mac_paste_macos;
 #[cfg(windows)]
 mod ssh_auth;
 #[cfg(target_os = "macos")]
@@ -165,6 +173,12 @@ fn main() {
     log::info!("builder: +setup");
     let app = app.setup(move |app| {
             log::info!("setup: starting");
+            // The paste progress panel on a Mac is drawn by this process itself and reads the
+            // chosen language from the same file the helper processes are pointed at.
+            #[cfg(target_os = "macos")]
+            if let Some(path) = tray_locale::native_locale_path(app.handle()) {
+                std::env::set_var("CALABI_UI_LOCALE_FILE", path);
+            }
             app.manage(login_window::LoginWindow::default());
             // Resolve + create the supervisor here (not in main) so we can ask
             // Tauri for a writable per-user dir to extract the embedded daemon
@@ -204,8 +218,9 @@ fn main() {
             .title("Calabi")
             .inner_size(420.0, 600.0)
             .min_inner_size(360.0, 360.0)
-            .resizable(true)
-            .maximizable(true)
+            // Keep native resizing disabled in both login and workspace modes.
+            .resizable(false)
+            .maximizable(false)
             .visible(false)
             .theme(None)
             .user_agent(&ua)
@@ -241,43 +256,26 @@ fn main() {
                             .title("Calabi failed to start")
                             .body(format!("Could not start the local daemon: {e}"))
                             .show();
+                        show_daemon_unresponsive(&handle);
                         return;
                     }
                     // Poll until healthz answers, then point the window at the
                     // daemon's ACTUAL console port and reveal it. The window
                     // starts on the bundled loading shell (shell/index.html);
-                    // we redirect it here via the same cross-origin
-                    // location.replace the shell used to do — except now to the
-                    // port WE picked, not a hard-coded :7400 that a foreign
-                    // service might own.
+                    // navigate via Tauri's native WebviewWindow::navigate to
+                    // avoid WKWebView JS-eval races during cold boot.
                     for _ in 0..40 {
                         if sup_for_start.status().await.running {
                             let url = sup_for_start.url();
                             info!("daemon up — navigating window to {url}");
-                            let handle_for_show = handle.clone();
-                            let _ = handle.run_on_main_thread(move || {
-                                if let Some(w) = handle_for_show.get_webview_window("main") {
-                                    let _ = w.eval(&format!(
-                                        "window.location.replace({url:?})"
-                                    ));
-                                    let _ = w.show();
-                                    login_window::fit_webview_window(&w, true);
-                                    let _ = w.set_focus();
-                                }
-                            });
+                            navigate_main_window(&handle, &url, true);
                             return;
                         }
                         tokio::time::sleep(Duration::from_millis(300)).await;
                     }
                     // Still no luck — show the window with the loading shell and
                     // surface a hint instead of spinning forever.
-                    if let Some(w) = handle.get_webview_window("main") {
-                        let _ = w.eval(
-                            "var m=document.getElementById('msg'); \
-                             if(m){m.innerHTML='<span style=\\'color:#ef4444\\'>守护进程未响应</span><br>请在托盘菜单中选择「重启服务」。';}",
-                        );
-                        let _ = w.show();
-                    }
+                    show_daemon_unresponsive(&handle);
                 });
 
                 // Tray-status refresh loop. Updates the tooltip + icon
@@ -287,6 +285,9 @@ fn main() {
                 tauri::async_runtime::spawn(async move {
                     loop {
                         let st = sup2.status().await;
+                        if st.running {
+                            navigate_main_window(&handle2, &sup2.url(), false);
+                        }
                         tray::refresh(&handle2, &sup2, &st).await;
                         login_window::refresh_if_monitor_changed(&handle2);
                         // Emit so the frontend (if mounted) can react too.
@@ -329,6 +330,47 @@ fn main() {
     log::info!("builder: .run() returned (app exited cleanly)");
 }
 
+fn is_loading_shell_url(url: &tauri::Url) -> bool {
+    url.scheme() == "tauri"
+        || url.host_str() == Some("tauri.localhost")
+        || url.as_str() == "about:blank"
+}
+
+fn navigate_main_window(handle: &tauri::AppHandle, url_str: &str, reveal: bool) {
+    let Ok(url) = tauri::Url::parse(url_str) else {
+        return;
+    };
+    let handle_for_nav = handle.clone();
+    let _ = handle.run_on_main_thread(move || {
+        if let Some(w) = handle_for_nav.get_webview_window("main") {
+            let should_nav = reveal || w.url().map(|u| is_loading_shell_url(&u)).unwrap_or(true);
+            if should_nav {
+                if let Err(e) = w.navigate(url) {
+                    log::warn!("navigate main window failed: {e}");
+                }
+            }
+            if reveal {
+                let _ = w.show();
+                login_window::fit_webview_window(&w, true);
+                let _ = w.set_focus();
+            }
+        }
+    });
+}
+
+fn show_daemon_unresponsive(handle: &tauri::AppHandle) {
+    let handle_for_show = handle.clone();
+    let _ = handle.run_on_main_thread(move || {
+        if let Some(w) = handle_for_show.get_webview_window("main") {
+            let _ = w.eval(
+                "var m=document.getElementById('msg'); \
+                 if(m){m.innerHTML='<span style=\\'color:#ef4444\\'>守护进程未响应</span><br>请在托盘菜单中选择「重启服务」。';}",
+            );
+            let _ = w.show();
+        }
+    });
+}
+
 /// User-Agent for the main webview. The trailing `CalabiDesktop/<ver>` token is
 /// what the daemon's status server matches to recognise the shell (see
 /// desktopUAMarker in apps/client/internal/status/status.go); the rest is an
@@ -347,4 +389,18 @@ fn desktop_user_agent() -> String {
          Chrome/120.0.0.0 Safari/537.36 CalabiDesktop/{}",
         env!("CARGO_PKG_VERSION")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loading_shell_url;
+
+    #[test]
+    fn loading_shell_url_detection() {
+        assert!(is_loading_shell_url(&tauri::Url::parse("tauri://localhost/index.html").unwrap()));
+        assert!(is_loading_shell_url(&tauri::Url::parse("http://tauri.localhost/index.html").unwrap()));
+        assert!(is_loading_shell_url(&tauri::Url::parse("about:blank").unwrap()));
+        assert!(!is_loading_shell_url(&tauri::Url::parse("http://127.0.0.1:7400/").unwrap()));
+        assert!(!is_loading_shell_url(&tauri::Url::parse("http://127.0.0.1:7400/#/overview").unwrap()));
+    }
 }

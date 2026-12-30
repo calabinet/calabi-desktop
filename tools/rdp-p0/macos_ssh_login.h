@@ -56,8 +56,12 @@ static BOOL ssh_write_request(LoginForm *form, unsigned port, BOOL clear) {
     char encoded[2001];
     ssh_hex(secret, length, encoded);
     report_login_display(form.panel.screen);
-    BOOL sent = fprintf(stdout, "ssh-connect %s %u %d %d %s\n", encodedUser, port,
-        form.remember.state == NSControlStateValueOn, length == 0, encoded) >= 0 && fflush(stdout) == 0;
+    // The Mac login adds its sound and file-copy options after the password.
+    BOOL sound = form.mac && form.audio.state == NSControlStateValueOn;
+    BOOL files = form.mac && form.files.state == NSControlStateValueOn;
+    BOOL sent = fprintf(stdout, "ssh-connect %s %u %d %d %s%s%s\n", encodedUser, port,
+        form.remember.state == NSControlStateValueOn, length == 0, encoded,
+        sound ? " audio=1" : "", files ? " files=1" : "") >= 0 && fflush(stdout) == 0;
     for (volatile char *p = encoded; p < encoded + sizeof(encoded); p++) *p = 0;
     return sent;
 }
@@ -74,13 +78,17 @@ static void ssh_read_reply(LoginForm *form) {
                 [NSApp terminate:nil];
                 return;
             }
-            NSString *hint = RDP_NS(SshConnectFailed);
-            if ([reply isEqualToString:@"auth\n"]) hint = RDP_NS(SshAuthFailed);
+            NSString *hint = active.mac ? RDP_NS(ConnectFailed) : RDP_NS(SshConnectFailed);
+            if ([reply isEqualToString:@"auth\n"]) hint = active.mac ? ([ssh_environment("CALABI_LOGIN_TARGET") isEqualToString:@"windows"] ? RDP_NS(LoginFailed) : RDP_NS(MacLoginFailed)) : RDP_NS(SshAuthFailed);
             else if ([reply isEqualToString:@"key-changed\n"]) hint = RDP_NS(SshHostKeyChanged);
             else if ([reply isEqualToString:@"key-rejected\n"]) hint = RDP_NS(SshHostKeyRejected);
             else if ([reply isEqualToString:@"read-failed\n"]) hint = RDP_NS(ReadFailed);
             else if ([reply isEqualToString:@"clear-failed\n"]) hint = RDP_NS(ClearFailed);
-            else if ([reply isEqualToString:@"cleared\n"]) hint = RDP_NS(Cleared);
+            else if ([reply isEqualToString:@"cleared\n"]) {
+                hint = RDP_NS(Cleared);
+                active.savedAccount = nil;
+                [active refreshSavedHint];
+            }
             else if ([reply isEqualToString:@"invalid\n"]) hint = RDP_NS(SshInvalidLogin);
             else if ([reply isEqualToString:@"timeout\n"]) hint = RDP_NS(SshLoginTimeout);
             [active failed:hint];
@@ -88,14 +96,64 @@ static void ssh_read_reply(LoginForm *form) {
     });
 }
 
-int calabi_ssh_login(void) {
+// The high frame rate way of remote login to Windows: the account goes to the shell the way a Mac
+// login does, and the answer comes back the same way. `done` is told whether the sign-in worked;
+// otherwise the form says why and waits for another try. `typed` is the password if it was typed. The password stays with the RDP helper.
+static void native_login(LoginForm *form, NSString *password, NSString *typed, void (^done)(BOOL ok, BOOL rejected)) {
+    NSString *account = form.account.stringValue;
+    size_t accountLength = [account lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    size_t length = [password lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    const char *user = account.UTF8String, *secret = password.UTF8String;
+    if (!user || !accountLength || accountLength > 128 || !secret || length > 1000 ||
+        strlen(secret) != length || strpbrk(secret, "\r\n")) {
+        [form failed:RDP_NS(TooLong)];
+        return;
+    }
+    char encodedUser[257], encoded[2001];
+    ssh_hex(user, accountLength, encodedUser);
+    ssh_hex(secret, length, encoded);
+    report_login_display(form.panel.screen);
+    BOOL sent = fprintf(stdout, "ssh-connect %s %u 0 0 %s%s%s\n", encodedUser, [form validatedPort], encoded,
+        form.audio.state == NSControlStateValueOn ? " audio=1" : "",
+        form.files.state == NSControlStateValueOn ? " files=1" : "") >= 0 && fflush(stdout) == 0;
+    for (volatile char *p = encoded; p < encoded + sizeof(encoded); p++) *p = 0;
+    if (!sent) { [form failed:RDP_NS(ConnectFailed)]; return; }
+    form.handedOff = YES;
+    __weak LoginForm *weakForm = form;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char line[64];
+        NSString *reply = fgets(line, sizeof(line), stdin) ? [NSString stringWithUTF8String:line] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LoginForm *active = weakForm;
+            if ([reply isEqualToString:@"busy\n"]) {
+                // Another computer has the only high frame rate session. The shell did not take this
+                // window over, so the other way in is still open, and nothing has to be typed again.
+                active.handedOff = NO;
+                active.password.stringValue = typed;
+                [active failed:RDP_NS(FrameBusy)];
+                return;
+            }
+            BOOL ok = [reply isEqualToString:@"ok\n"], rejected = [reply isEqualToString:@"auth\n"];
+            done(ok, rejected);
+            if (!ok && reply) [active failed:rejected ? RDP_NS(LoginFailed) : RDP_NS(ConnectFailed)];
+        });
+    });
+}
+
+// `--ssh-login` and `--mac-login` (remote login to a Mac: account and password, no port row) share the
+// dialog and the line protocol with the shell.
+static int calabi_login_main(BOOL mac) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         __attribute__((objc_precise_lifetime)) LoginForm *form = [[LoginForm alloc] initWithName:ssh_environment("CALABI_RDP_NAME")
-            host:ssh_environment("CALABI_P0_PEER") ssh:YES];
+            host:ssh_environment("CALABI_P0_PEER") ssh:YES mac:mac];
         form.account.stringValue = ssh_environment("CALABI_RDP_ACCOUNT_HINT");
         [form applyPortHint:ssh_environment("CALABI_SSH_PORT")];
+        if ([ssh_environment("CALABI_LOGIN_SAVED") isEqualToString:@"1"]) {
+            form.savedAccount = form.account.stringValue;
+            [form refreshSavedHint];
+        }
         __weak LoginForm *weakForm = form;
         form.submit = ^(unsigned port) {
             LoginForm *active = weakForm;
@@ -137,6 +195,9 @@ int calabi_ssh_login(void) {
         return 0;
     }
 }
+
+int calabi_ssh_login(void) { return calabi_login_main(NO); }
+int calabi_mac_login(void) { return calabi_login_main(YES); }
 
 int calabi_ssh_confirm(const char *prompt, const char *directory) {
     @autoreleasepool {

@@ -9,7 +9,7 @@ New-Item -ItemType Directory -Path $work | Out-Null
 try {
     $env:GOWORK = 'off'
     $fake = Join-Path $work 'stand-in.exe'
-    & pwsh -NoProfile -File (Join-Path $here '../../../../scripts/dev/build.ps1') go build -o $fake (Join-Path $here 'fakedaemon/main.go')
+    & (Get-Process -Id $PID).Path -NoProfile -File (Join-Path $here '../../../../scripts/dev/build.ps1') go build -o $fake (Join-Path $here 'fakedaemon/main.go')
     if ($LASTEXITCODE -ne 0) { throw 'Stand-in build failed.' }
     $install = Join-Path $work 'install'
     $other = Join-Path $work 'other'
@@ -55,6 +55,26 @@ try {
     # The fake daemon is intentionally left alive by process cleanup; stop only
     # our test instance before the independent write-access check.
     Stop-Process -InputObject $daemon -Force; $daemon.WaitForExit()
+    # The service has stopped by now; the session it ended left these behind.
+    $restores = @{}
+    foreach ($directory in @($install, $other)) {
+        $path = Join-Path $directory 'calabi-win-remote-host.exe'
+        Copy-Item -LiteralPath $fake -Destination $path
+        $restores[$directory] = Start-Process -FilePath $path -ArgumentList '--finish-restore' -WindowStyle Hidden -PassThru
+        $victims += $restores[$directory]
+    }
+    Start-Sleep -Milliseconds 400
+    if (@($restores.Values | Where-Object HasExited).Count) { throw 'A restore stand-in did not stay running.' }
+    & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -InstallDir $install -VerifyOnly -WaitSeconds 10
+    if ($LASTEXITCODE -ne 0) { throw 'A leftover restore process blocked the upgrade.' }
+    if (-not $restores[$install].HasExited -or $restores[$other].HasExited) { throw 'Stopped the wrong restore process.' }
+    # A live agent is not ours to stop: the upgrade must refuse instead.
+    $live = Start-Process -FilePath (Join-Path $install 'calabi-win-remote-host.exe') -ArgumentList '--pipe x' -WindowStyle Hidden -PassThru
+    $victims += $live
+    Start-Sleep -Milliseconds 400
+    $refusal = & $shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "& '$script' -InstallDir '$install' -VerifyOnly -WaitSeconds 1 2>&1; exit `$LASTEXITCODE"
+    if ($LASTEXITCODE -eq 0 -or $live.HasExited) { throw 'Replaced or stopped a running agent.' }
+    Stop-Process -InputObject $live -Force; $live.WaitForExit()
     . $script -InstallDir $install
     $lockedPath = Join-Path $install 'rdp/locked.dll'
     [IO.File]::WriteAllText($lockedPath,'keep these bytes')
@@ -79,6 +99,7 @@ try {
     } finally { Stop-Job $job -ErrorAction SilentlyContinue; Remove-Job $job -Force }
     if ((Get-FileHash $lockedPath).Hash -ne $before) { throw 'Write probe changed file content.' }
     Write-Output 'PASS: file lock timeout reports DLL; delayed release retries successfully; content unchanged.'
+    Write-Output 'PASS: a restore process left by the ended session is stopped; a live agent still blocks the upgrade.'
     Write-Output 'PASS: current desktop, stdio relay and background agent stopped; daemon and other installation untouched.'
 } finally {
     $env:GOWORK = $previousWork

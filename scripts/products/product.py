@@ -50,9 +50,13 @@ def paths(product):
               "scripts/dev/build-cache.ps1", "scripts/dev/build-cache-policy.psd1", "scripts/dev/build-guard.sh"]
     if product == "android":
         return common + ["scripts/mobile", "tools/rdp-p0/copy_binding_channel.h"]
-    return common + ["tools/rdp-p0", "tools/rdp-finder-menu", "scripts/build-desktop.ps1",
+    return common + ["tools/rdp-p0", "tools/rdp-finder-menu", "tools/win-virtual-display", "tools/win-remote-agent",
+                     "tools/mac-remote-agent",
+                     "scripts/build-desktop.ps1",
+                     "scripts/dev/desktop-build-tree.py",
                      "scripts/build-desktop.sh", "scripts/gen-desktop-icons.ps1", "scripts/gen-desktop-icons.sh",
                      "scripts/bundle-macos-rdp.sh", "scripts/verify-macos-rdp-bundle.sh",
+                     "scripts/bundle-macos-remote-agent.sh", "scripts/verify-macos-remote-agent.sh",
                      "scripts/package-macos-pkg.sh", "scripts/stage-release-installer.sh",
                      "scripts/macos-installer-resources", "scripts/gen-source-icon"]
 

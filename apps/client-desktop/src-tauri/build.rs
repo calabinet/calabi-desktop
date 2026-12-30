@@ -24,6 +24,19 @@ fn main() {
     }
     embed_daemon();
 
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/macos_window_minimize.m");
+        println!("cargo:rerun-if-changed=src/macos_paste_progress.m");
+        cc::Build::new()
+            .file("src/macos_window_minimize.m")
+            .file("src/macos_paste_progress.m")
+            .include("../../../tools/rdp-p0")
+            .flag("-fobjc-arc")
+            .compile("calabi_macos_minimize");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
+    }
+
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && std::env::var_os("CARGO_FEATURE_RDP_NATIVE_MACOS").is_some()
     {

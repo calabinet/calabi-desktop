@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "calabi-desktop"
-version = "3.7.0"
+version = "3.8.0"
 dependencies = [
  "cc",
  "env_logger",
@@ -500,6 +500,7 @@ dependencies = [
  "log",
  "notify-rust",
  "openssh-sftp-client",
+ "png",
  "portable-pty",
  "reqwest 0.12.28",
  "serde",

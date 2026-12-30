@@ -11,6 +11,7 @@
 #   /Library/Application Support/Calabi/bin/calabi        (the daemon binary)
 #   /Library/Calabi/bin/calabi                            (ordinary-user helper)
 #   /Library/LaunchDaemons/com.calabi.daemon.plist        (root LaunchDaemon)
+#   /Library/LaunchAgents/net.calabi.remote-{guard,capture,check}.plist
 # postinstall (bulk) bootstraps the LaunchDaemon so the service runs immediately.
 #
 # Auth model: the service runs as root and serves the console at :7400 with NO
@@ -24,6 +25,9 @@
 #   --sign         Sign the pkg with $CALABI_INSTALLER_IDENTITY (Developer ID
 #                  Installer: …) — required for distribution / Gatekeeper.
 #   --notarize     After signing, submit to notarytool + staple. Needs
+#                  $CALABI_NOTARY_PROFILE, a keychain profile made once with
+#                  `xcrun notarytool store-credentials` (keeps the password out of
+#                  the environment and the process list), or
 #                  $APPLE_ID / $APPLE_TEAM_ID / $APPLE_PASSWORD (app-specific).
 #
 # Run from the repo root.
@@ -53,6 +57,21 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
+
+# Ask for everything signing needs before the long part, not after it.
+NOTARY_AUTH=()
+if [[ $DO_SIGN -eq 1 ]]; then
+  : "${CALABI_INSTALLER_IDENTITY:?--sign needs \$CALABI_INSTALLER_IDENTITY (Developer ID Installer: …)}"
+fi
+if [[ $DO_NOTARIZE -eq 1 ]]; then
+  if [[ -n "${CALABI_NOTARY_PROFILE:-}" ]]; then
+    NOTARY_AUTH=(--keychain-profile "$CALABI_NOTARY_PROFILE")
+  else
+    : "${APPLE_ID:?--notarize needs \$CALABI_NOTARY_PROFILE, or \$APPLE_ID, \$APPLE_TEAM_ID and \$APPLE_PASSWORD}"
+    : "${APPLE_TEAM_ID:?--notarize needs \$APPLE_TEAM_ID}"; : "${APPLE_PASSWORD:?--notarize needs \$APPLE_PASSWORD}"
+    NOTARY_AUTH=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD")
+  fi
+fi
 
 # Identifiers + paths. The daemon bundle id (com.calabi.daemon) is deliberately
 # distinct from the app's (com.calabi.desktop) — see the plan doc.
@@ -93,23 +112,72 @@ mkdir -p "$PAYLOAD/Applications" \
          "$PAYLOAD${DAEMON_INSTALL_DIR}" \
          "$PAYLOAD${FILE_AGENT_INSTALL_DIR}" \
          "$PAYLOAD/Library/LaunchDaemons" \
+         "$PAYLOAD/Library/LaunchAgents" \
          "$SCRIPTS"
 
 # 1. App bundle → /Applications
 cp -R "$APP" "$PAYLOAD/Applications/"
 
 # 2. Daemon binary → /Library/Application Support/Calabi/bin/calabi
-cp -f "$DAEMON" "$PAYLOAD${DAEMON_INSTALL_DIR}/calabi"
+#    When --sign/--notarize is requested, ensure the standalone Mach-O daemon
+#    (copied to both root service and ordinary-user helper paths) carries a
+#    Developer ID Application + hardened runtime signature required by notarytool.
+DAEMON_STAGE="$DAEMON"
+if [[ $DO_SIGN -eq 1 ]]; then
+  DAEMON_STAGE="$WORK/calabi-signed"
+  cp -f "$DAEMON" "$DAEMON_STAGE"
+  chmod 755 "$DAEMON_STAGE"
+  if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && "${APPLE_SIGNING_IDENTITY}" != "-" ]]; then
+    echo "==> codesign daemon ($APPLE_SIGNING_IDENTITY)"
+    # Named, or codesign takes the identifier from the temporary file's name.
+    codesign --force --options runtime --timestamp --identifier "$DAEMON_LABEL" \
+      --sign "$APPLE_SIGNING_IDENTITY" "$DAEMON_STAGE"
+    codesign --verify --strict "$DAEMON_STAGE"
+  else
+    daemon_sig="$(codesign -dvv "$DAEMON_STAGE" 2>&1 || true)"
+    if ! grep -q "Authority=Developer ID Application:" <<<"$daemon_sig" || ! grep -q "(runtime)" <<<"$daemon_sig"; then
+      echo "error: --sign/--notarize needs \$APPLE_SIGNING_IDENTITY (Developer ID Application: …) to sign the standalone calabi binary for notarization." >&2
+      exit 1
+    fi
+  fi
+  # The daemon only talks to a remote-control agent signed by its own team, so a
+  # package that mixes teams installs fine and then refuses every session.
+  team_of() { { codesign -dv "$1" 2>&1 || true; } | sed -n 's/^TeamIdentifier=//p'; }
+  daemon_team="$(team_of "$DAEMON_STAGE")"
+  [[ "$daemon_team" =~ ^[A-Z0-9]{10}$ ]] || { echo "error: the daemon's signature has no Team ID (got '${daemon_team}')." >&2; exit 1; }
+  for signed in "$APP" "$APP/Contents/MacOS/calabi-rdp" \
+                "$APP/Contents/MacOS/CalabiRemoteFiles.app" "$APP/Contents/MacOS/CalabiRemoteAgent.app"; do
+    team="$(team_of "$signed")"
+    [[ "$team" == "$daemon_team" ]] || {
+      echo "error: $signed is signed by '${team:-nobody}', the daemon by $daemon_team." >&2
+      echo "       Export APPLE_SIGNING_IDENTITY before build-desktop.sh, then build the app again." >&2
+      exit 1; }
+  done
+  echo "==> app and daemon signed by team $daemon_team"
+fi
+
+cp -f "$DAEMON_STAGE" "$PAYLOAD${DAEMON_INSTALL_DIR}/calabi"
 chmod 755 "$PAYLOAD${DAEMON_INSTALL_DIR}/calabi"
 
 # The service data directory is root-only. Keep an identical executable outside
 # it for the ordinary-user file agent, without changing the signed app bundle.
-cp -f "$DAEMON" "$PAYLOAD${FILE_AGENT_INSTALL_DIR}/calabi"
+cp -f "$DAEMON_STAGE" "$PAYLOAD${FILE_AGENT_INSTALL_DIR}/calabi"
 chmod 755 "$PAYLOAD/Library/Calabi" "$PAYLOAD${FILE_AGENT_INSTALL_DIR}" \
           "$PAYLOAD${FILE_AGENT_INSTALL_DIR}/calabi"
 
+# 2b. Remote-control agents (on demand: nothing runs until the daemon starts one).
+for agent in guard capture check; do
+  src="$ROOT/scripts/macos-installer-resources/launchagents/net.calabi.remote-${agent}.plist"
+  plutil -lint "$src" >/dev/null
+  cp -f "$src" "$PAYLOAD/Library/LaunchAgents/net.calabi.remote-${agent}.plist"
+  chmod 644 "$PAYLOAD/Library/LaunchAgents/net.calabi.remote-${agent}.plist"
+done
+
 # 3. LaunchDaemon plist. Minimal: run the daemon as root with the system-service
 #    marker so it uses SystemDataDir + logs where postinstall can read it.
+#    Interactive: without a ProcessType launchd throttles the daemon's CPU and I/O. It carries
+#    every packet of the private network and the remote-control hand-over, both of which were
+#    slowest right after a login, when the Mac is busiest (2026-12-26).
 cat > "$PAYLOAD${PLIST_INSTALL_PATH}" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -127,6 +195,7 @@ cat > "$PAYLOAD${PLIST_INSTALL_PATH}" <<PLIST
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>/Library/Application Support/Calabi/daemon.log</string>
   <key>StandardErrorPath</key><string>/Library/Application Support/Calabi/daemon.log</string>
 </dict>
@@ -138,6 +207,50 @@ PLIST
 cat > "$SCRIPTS/postinstall" <<'POST'
 #!/bin/bash
 set -e
+# --- desktop app restart (apps/client-desktop/tests/macos-pkg-restart-app.sh runs this block)
+# Replacing the bundle leaves the old app running, in the menu bar even with its window closed.
+# It then starts the NEW helpers and talks to the new daemon without knowing what they need.
+# Only an app that is running is restarted, by its exact path, for the person who runs it.
+APP="/Applications/Calabi.app"
+APP_EXE=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$APP/Contents/Info.plist" 2>/dev/null) ||
+  APP_EXE=calabi-desktop
+app_pids() { # <program> [uid]: "pid uid" per process
+  ps -axww -o pid=,uid=,comm= 2>/dev/null |
+    awk -v want="$APP/Contents/MacOS/$1" -v uid="${2:-}" '
+      { pid=$1; owner=$2; sub(/^[ \t]*[0-9]+[ \t]+[0-9]+[ \t]+/, "") }
+      $0 == want && (uid == "" || owner == uid) { print pid, owner }' || true
+}
+stop_app() { # <program> <uid>
+  local pid owner
+  for signal in TERM KILL; do
+    app_pids "$1" "$2" | while read -r pid owner; do kill -s "$signal" "$pid" 2>/dev/null || true; done
+    for _ in $(seq 1 20); do
+      [ -n "$(app_pids "$1" "$2")" ] || return 0
+      sleep 0.25
+    done
+  done
+  return 1
+}
+restart_app() {
+  local uid user
+  for uid in $(app_pids "$APP_EXE" | awk '{ print $2 }' | sort -u); do
+    user=$(id -nu "$uid" 2>/dev/null) || continue
+    if ! stop_app "$APP_EXE" "$uid"; then
+      echo "postinstall: the running Calabi app did not quit; quit and reopen it" >&2
+      continue
+    fi
+    # A sign-in or session window outlives the app that opened it.
+    stop_app calabi-rdp "$uid" || true
+    # Launch Services can refuse for a moment after the old instance has gone.
+    for _ in 1 2 3 4 5; do
+      launchctl asuser "$uid" sudo -H -u "$user" open -g "$APP" 2>/dev/null || true
+      sleep 1
+      [ -z "$(app_pids "$APP_EXE" "$uid")" ] || continue 2
+    done
+    echo "postinstall: Calabi was closed for the update; open it again" >&2
+  done
+}
+# --- end of desktop app restart
 LABEL="com.calabi.daemon"
 PLIST="/Library/LaunchDaemons/${LABEL}.plist"
 mkdir -p "/Library/Application Support/Calabi"
@@ -149,6 +262,40 @@ chown root:wheel "/Library/Calabi" "/Library/Calabi/bin" "/Library/Calabi/bin/ca
 chmod 755 "/Library/Calabi" "/Library/Calabi/bin" "/Library/Calabi/bin/calabi"
 chown root:wheel "$PLIST"
 chmod 644 "$PLIST"
+# Remote-control agents: root-owned, then registered for the person at the Mac so the daemon can
+# start them on demand. A failure here must never fail the install: the feature is off by
+# default and the files are loaded at the next login anyway.
+for agent in guard capture check; do
+  AGENT_PLIST="/Library/LaunchAgents/net.calabi.remote-${agent}.plist"
+  [ -f "$AGENT_PLIST" ] && chown root:wheel "$AGENT_PLIST" && chmod 644 "$AGENT_PLIST" || true
+done
+agent_user=$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)
+case "$agent_user" in
+  ''|root|loginwindow|_mbsetupuser) ;;
+  *) agent_uid=$(/usr/bin/id -u "$agent_user" 2>/dev/null || true)
+     if [ -n "$agent_uid" ] && [ "$agent_uid" -ge 501 ]; then
+       for agent in guard capture check; do
+         # Upgrade: a loaded copy is replaced. This runs before the daemon is reloaded, so if
+         # a guard is running the daemon is still there to see it drop and lock the screen.
+         # bootout can return while launchd is still tearing the job down and a bootstrap that
+         # lands in that gap fails: wait until the old job is gone, then retry.
+         target="gui/${agent_uid}/net.calabi.remote-${agent}"
+         /bin/launchctl bootout "$target" 2>/dev/null || true
+         for _ in $(seq 1 40); do
+           /bin/launchctl print "$target" >/dev/null 2>&1 || break
+           sleep 0.25
+         done
+         loaded=0
+         for _ in 1 2 3 4 5; do
+           if /bin/launchctl bootstrap "gui/${agent_uid}" "/Library/LaunchAgents/net.calabi.remote-${agent}.plist" 2>/dev/null; then
+             loaded=1; break
+           fi
+           sleep 1
+         done
+         [ "$loaded" = 1 ] || echo "postinstall: remote-control agent ${agent} will load at the next login" >&2
+       done
+     fi ;;
+esac
 # Register/enable the menu for the actual console user, not Installer's root user.
 # No logged-in GUI user: the ordinary-user helper will attempt this on first use.
 MENU_ACTIVATE="/Applications/Calabi.app/Contents/MacOS/CalabiRemoteFiles.app/Contents/Resources/activate-menu.sh"
@@ -182,7 +329,11 @@ fi
 # enable BEFORE bootstrap: a service someone disabled refuses to bootstrap.
 launchctl enable "system/${LABEL}" 2>/dev/null || true
 for attempt in 1 2 3 4 5; do
-  launchctl bootstrap system "$PLIST" && exit 0
+  if launchctl bootstrap system "$PLIST"; then
+    # Last, so that the new app finds the new daemon. It must never fail the install.
+    restart_app || true
+    exit 0
+  fi
   echo "postinstall: bootstrap attempt ${attempt} failed" >&2
   sleep 2
 done
@@ -212,7 +363,9 @@ COMPONENT_PLIST="$WORK/component.plist"
 pkgbuild --analyze --root "$PAYLOAD" "$COMPONENT_PLIST"
 n=0
 while /usr/libexec/PlistBuddy -c "Print :$n" "$COMPONENT_PLIST" >/dev/null 2>&1; do
-  /usr/libexec/PlistBuddy -c "Set :$n:BundleIsRelocatable false" "$COMPONENT_PLIST"
+  # Newer pkgbuild (macOS 27) leaves the key out of the analysis: Set then fails, so add it.
+  /usr/libexec/PlistBuddy -c "Set :$n:BundleIsRelocatable false" "$COMPONENT_PLIST" 2>/dev/null ||
+    /usr/libexec/PlistBuddy -c "Add :$n:BundleIsRelocatable bool false" "$COMPONENT_PLIST"
   n=$((n + 1))
 done
 # Zero entries = analyze found no bundle, so the loop switched nothing off. Build
@@ -262,8 +415,7 @@ if ! awk '
 fi
 product_args=(--distribution "$DISTRIBUTION" --package-path "$WORK" --resources "$RESOURCES")
 if [[ $DO_SIGN -eq 1 ]]; then
-  : "${CALABI_INSTALLER_IDENTITY:?--sign needs \$CALABI_INSTALLER_IDENTITY (Developer ID Installer: …)}"
-  product_args+=(--sign "$CALABI_INSTALLER_IDENTITY")
+  product_args+=(--sign "$CALABI_INSTALLER_IDENTITY" --timestamp)
 fi
 productbuild "${product_args[@]}" "$OUT"
 
@@ -272,16 +424,30 @@ if [[ $universal -eq 1 ]]; then
   pkgutil --expand-full "$OUT" "$WORK/product-expanded"
   extracted="$WORK/product-expanded/calabi-component.pkg/Payload"
   bash "$ROOT/scripts/verify-macos-rdp-bundle.sh" "$extracted/Applications/Calabi.app"
-  cmp "$DAEMON" "$extracted${DAEMON_INSTALL_DIR}/calabi"
-  cmp "$DAEMON" "$extracted${FILE_AGENT_INSTALL_DIR}/calabi"
+  CALABI_REQUIRE_TEAM_ID=$DO_SIGN bash "$ROOT/scripts/verify-macos-remote-agent.sh" "$extracted/Applications/Calabi.app"
+  for agent in guard capture check; do
+    cmp "$ROOT/scripts/macos-installer-resources/launchagents/net.calabi.remote-${agent}.plist" \
+        "$extracted/Library/LaunchAgents/net.calabi.remote-${agent}.plist"
+  done
+  cmp "$DAEMON_STAGE" "$extracted${DAEMON_INSTALL_DIR}/calabi"
+  cmp "$DAEMON_STAGE" "$extracted${FILE_AGENT_INSTALL_DIR}/calabi"
 fi
 
 if [[ $DO_NOTARIZE -eq 1 ]]; then
-  : "${APPLE_ID:?--notarize needs \$APPLE_ID}"; : "${APPLE_TEAM_ID:?\$APPLE_TEAM_ID}"; : "${APPLE_PASSWORD:?\$APPLE_PASSWORD}"
   echo "==> notarytool submit (wait)"
-  xcrun notarytool submit "$OUT" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD" --wait
+  # notarytool can exit 0 for a rejected submission: read the verdict, and show why.
+  verdict="$(xcrun notarytool submit "$OUT" "${NOTARY_AUTH[@]}" --wait 2>&1 | tee >(cat >&2))" || true
+  if ! grep -qE '^[[:space:]]*status: Accepted' <<<"$verdict"; then
+    submission="$(sed -nE 's/^[[:space:]]*id: ([0-9a-f-]+).*/\1/p' <<<"$verdict" | head -n 1)"
+    [[ -z "$submission" ]] || xcrun notarytool log "$submission" "${NOTARY_AUTH[@]}" >&2 || true
+    echo "error: Apple did not accept the package." >&2
+    exit 1
+  fi
   echo "==> staple"
   xcrun stapler staple "$OUT"
+  xcrun stapler validate "$OUT"
+  echo "==> Gatekeeper"
+  spctl --assess --type install --verbose=2 "$OUT"
 fi
 
 # Optional: sign the pkg into a self-update manifest entry. Skipped unless

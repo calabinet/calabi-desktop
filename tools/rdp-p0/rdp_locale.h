@@ -23,6 +23,27 @@ static inline RdpLocale rdp_locale_parse(const char *code) {
     if(code)for(int i=0;i<RdpLocaleCount;i++)if(!strcmp(code,rdp_locale_codes[i]))return (RdpLocale)i;
     return RdpLocaleInvalid;
 }
+#ifdef _WIN32
+/* The display language of Windows, for a helper nobody told which language to use. */
+static inline RdpLocale rdp_locale_system(void) {
+    LANGID id=GetUserDefaultUILanguage();
+    switch(PRIMARYLANGID(id)){
+    case LANG_CHINESE: {
+        WORD sub=SUBLANGID(id);
+        return sub==SUBLANG_CHINESE_TRADITIONAL||sub==SUBLANG_CHINESE_HONGKONG||sub==SUBLANG_CHINESE_MACAU
+            ? RdpLocaleTraditional : RdpLocaleSimplified;
+    }
+    case LANG_JAPANESE: return RdpLocaleJapanese;
+    case LANG_KOREAN: return RdpLocaleKorean;
+    case LANG_GERMAN: return RdpLocaleGerman;
+    case LANG_FRENCH: return RdpLocaleFrench;
+    case LANG_SPANISH: return RdpLocaleSpanish;
+    case LANG_ITALIAN: return RdpLocaleItalian;
+    case LANG_PORTUGUESE: return RdpLocalePortuguese;
+    default: return RdpLocaleEnglish;
+    }
+}
+#endif
 static inline RdpLocale rdp_locale_current(void) {
     char code[16]={0};
 #ifdef _WIN32
@@ -55,7 +76,11 @@ static inline RdpLocale rdp_locale_current(void) {
         locale=rdp_locale_parse(getenv("CALABI_UI_LOCALE"));
 #endif
     }
+#ifdef _WIN32
+    return locale==RdpLocaleInvalid?rdp_locale_system():locale;
+#else
     return locale==RdpLocaleInvalid?RdpLocaleEnglish:locale;
+#endif
 }
 
 typedef enum {

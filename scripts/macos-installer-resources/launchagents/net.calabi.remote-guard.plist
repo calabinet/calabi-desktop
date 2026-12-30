@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  On-demand LaunchAgent for the remote-control guard.
+  It is loaded in every user graphical session but never starts by itself: no RunAtLoad,
+  no KeepAlive. The daemon starts it with `launchctl kickstart` only while an authorised
+  remote session needs it. Installed by the pkg.
+-->
+<plist version="1.0"><dict>
+  <key>Label</key><string>net.calabi.remote-guard</string>
+  <key>ProgramArguments</key><array>
+    <string>/Applications/Calabi.app/Contents/MacOS/CalabiRemoteAgent.app/Contents/MacOS/calabi-guard</string>
+    <string>--socket</string><string>/var/run/calabi/guard.sock</string>
+  </array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ThrottleInterval</key><integer>1</integer>
+  <key>ProcessType</key><string>Interactive</string>
+</dict></plist>

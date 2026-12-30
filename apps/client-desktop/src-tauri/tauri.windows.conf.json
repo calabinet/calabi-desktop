@@ -3,6 +3,7 @@
   "bundle": {
     "resources": {
       "binaries/calabi.exe": "calabi.exe",
+      "binaries/calabi-win-remote-host.exe": "calabi-win-remote-host.exe",
       "../../client/internal/status/ui/public/ssh-notices.txt": "ssh-notices.txt"
     },
     "windows": {

@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template. Privacy preferences for the Calabi remote-control agent on managed Macs
+  (README.md next to this file).
+
+  Before deploying, replace the two placeholders in every CodeRequirement:
+    __TEAM_ID__   the Apple Developer Team ID that signs Calabi.app (the release signing identity)
+  The requirement below is the one the Developer ID release build satisfies. A development
+  build signed with a self-signed certificate needs the certificate-leaf form instead
+  (see README.md).
+
+  What a profile can and cannot do (Apple's PPPC reference):
+    Accessibility, PostEvent        Allow            granted silently
+    ScreenCapture, ListenEvent      AllowStandardUserToSetSystemService
+                                    the profile cannot grant them; it only lets a standard
+                                    user approve them once, without an administrator
+-->
+<plist version="1.0">
+<dict>
+  <key>PayloadType</key><string>Configuration</string>
+  <key>PayloadVersion</key><integer>1</integer>
+  <key>PayloadIdentifier</key><string>net.calabi.remote-agent.pppc</string>
+  <key>PayloadUUID</key><string>7B0F7A3E-5C0D-4E8B-9D55-0C1A2B3C4D01</string>
+  <key>PayloadDisplayName</key><string>Calabi remote control: privacy permissions</string>
+  <key>PayloadDescription</key><string>Lets the Calabi remote-control agent use the permissions it needs on this Mac. Screen Recording and Input Monitoring still need one approval by the person at the Mac.</string>
+  <key>PayloadOrganization</key><string>Calabi</string>
+  <key>PayloadScope</key><string>System</string>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>PayloadType</key><string>com.apple.TCC.configuration-profile-policy</string>
+      <key>PayloadVersion</key><integer>1</integer>
+      <key>PayloadIdentifier</key><string>net.calabi.remote-agent.pppc.policy</string>
+      <key>PayloadUUID</key><string>7B0F7A3E-5C0D-4E8B-9D55-0C1A2B3C4D02</string>
+      <key>PayloadDisplayName</key><string>Calabi Remote Agent</string>
+      <key>Services</key>
+      <dict>
+        <key>Accessibility</key>
+        <array>
+          <dict>
+            <key>Identifier</key><string>net.calabi.remote-agent</string>
+            <key>IdentifierType</key><string>bundleID</string>
+            <key>CodeRequirement</key><string>identifier "net.calabi.remote-agent" and anchor apple generic and certificate leaf[subject.OU] = "__TEAM_ID__"</string>
+            <key>Authorization</key><string>Allow</string>
+            <key>Comment</key><string>Lets the agent inject remote keyboard and mouse input.</string>
+          </dict>
+        </array>
+        <key>PostEvent</key>
+        <array>
+          <dict>
+            <key>Identifier</key><string>net.calabi.remote-agent</string>
+            <key>IdentifierType</key><string>bundleID</string>
+            <key>CodeRequirement</key><string>identifier "net.calabi.remote-agent" and anchor apple generic and certificate leaf[subject.OU] = "__TEAM_ID__"</string>
+            <key>Authorization</key><string>Allow</string>
+            <key>Comment</key><string>Sending events is its own permission; a managed Accessibility grant may not cover it.</string>
+          </dict>
+        </array>
+        <key>ScreenCapture</key>
+        <array>
+          <dict>
+            <key>Identifier</key><string>net.calabi.remote-agent</string>
+            <key>IdentifierType</key><string>bundleID</string>
+            <key>CodeRequirement</key><string>identifier "net.calabi.remote-agent" and anchor apple generic and certificate leaf[subject.OU] = "__TEAM_ID__"</string>
+            <key>Authorization</key><string>AllowStandardUserToSetSystemService</string>
+            <key>Comment</key><string>A profile cannot grant Screen Recording. This only lets a standard user approve it.</string>
+          </dict>
+        </array>
+        <key>ListenEvent</key>
+        <array>
+          <dict>
+            <key>Identifier</key><string>net.calabi.remote-agent</string>
+            <key>IdentifierType</key><string>bundleID</string>
+            <key>CodeRequirement</key><string>identifier "net.calabi.remote-agent" and anchor apple generic and certificate leaf[subject.OU] = "__TEAM_ID__"</string>
+            <key>Authorization</key><string>AllowStandardUserToSetSystemService</string>
+            <key>Comment</key><string>A profile cannot grant Input Monitoring. This only lets a standard user approve it.</string>
+          </dict>
+        </array>
+      </dict>
+    </dict>
+  </array>
+</dict>
+</plist>

@@ -1,0 +1,7 @@
+# Type and move the mouse while this runs: the guard reports how many events it dropped.
+expect hello
+send arm
+expect armed 5
+pinging 20
+send disarm
+expect disarmed 3

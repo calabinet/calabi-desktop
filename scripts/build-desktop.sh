@@ -2,16 +2,12 @@
 # build-desktop.sh — full desktop release pipeline for Linux + macOS.
 #
 # Order of operations:
-#   1. Build the calabi daemon binary for the host platform — or, when a macOS
-#      --target is given, for that target's arch(es), lipo'd into one fat
-#      Mach-O for universal (so the Tauri build can bake it in).
-#   2. Build the embedded SPA (npm run build) — required for the daemon
-#      to embed the latest UI.
-#   3. Rebuild the daemon AFTER step 2 so the binary contains the fresh
-#      SPA dist.
-#   4. Copy the daemon binary into apps/client-desktop/ where
-#      tauri.conf.json's bundle.resources expects it.
-#   5. cargo tauri build — produces installers under
+#   1. Copy current build inputs to a writable temporary source tree.
+#   2. Build the embedded SPA (npm run build) inside that tree.
+#   3. Build the daemon from the same tree for the selected architecture(s),
+#      producing a fat Mach-O when the target is universal.
+#   4. Stage the daemon and run cargo tauri build from the copied source.
+#      Installers remain under
 #      apps/client-desktop/src-tauri/target/release/bundle/.
 #
 # Args:
@@ -43,6 +39,25 @@ done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+PYTHON_CMD=python3
+command -v "$PYTHON_CMD" >/dev/null 2>&1 || PYTHON_CMD=python
+if [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* ]]; then
+  mkdir -p "$ROOT/dist"
+  BUILD_PARENT="$(mktemp -d "$ROOT/dist/calabi-desktop-XXXXXXXX")"
+  if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+    CARGO_TARGET_DIR="$(cygpath -u "$CARGO_TARGET_DIR")"
+  fi
+else
+  BUILD_PARENT="$(mktemp -d)"
+fi
+trap 'rm -rf "$BUILD_PARENT"' EXIT
+BUILD_ROOT="$BUILD_PARENT/source"
+"$PYTHON_CMD" "$ROOT/scripts/dev/desktop-build-tree.py" --root "$ROOT" --destination "$BUILD_ROOT"
+export GOWORK="$BUILD_ROOT/go.work"
+# Cargo may update its manifest, lockfile and generated schemas. Keep those
+# changes in BUILD_ROOT, but retain the normal artifact/cache destination.
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/apps/client-desktop/src-tauri/target}"
+[[ "$CARGO_TARGET_DIR" == /* ]] || { echo "Use an absolute CARGO_TARGET_DIR." >&2; exit 1; }
 
 if [[ -f product-build.json ]]; then
   PYTHON_CMD=python3
@@ -54,7 +69,7 @@ if [[ -f product-build.json ]]; then
 fi
 echo "==> 1/4 SPA build"
 if [[ $SKIP_SPA -eq 0 ]]; then
-  (cd apps/client/internal/status/ui && npm ci --no-audit --no-fund && npm run build)
+  (cd "$BUILD_ROOT/apps/client/internal/status/ui" && npm ci --no-audit --no-fund && npm run build)
 else
   echo "    (skipped via --skip-spa)"
 fi
@@ -78,8 +93,8 @@ command -v go >/dev/null 2>&1 || {
 # so for production it MUST be a release build — else the shipped app runs a
 # daemon pointing at localhost with the committed DEV edge CA. Mirror
 # scripts/package-release-client.sh's bake when EDGE_CA is set; else warn.
-VERSION="$(tr -d '[:space:]' < apps/client-desktop/VERSION)"
-CORE_VERSION="$(tr -d '[:space:]' < VERSION)"
+VERSION="$(tr -d '[:space:]' < "$BUILD_ROOT/apps/client-desktop/VERSION")"
+CORE_VERSION="$(tr -d '[:space:]' < "$BUILD_ROOT/VERSION")"
 export CALABI_BUNDLED_CORE_VERSION="$CORE_VERSION"
 PYTHON_CMD=python3
 command -v "$PYTHON_CMD" >/dev/null 2>&1 || PYTHON_CMD=python
@@ -91,9 +106,9 @@ export CALABI_BUNDLED_CORE_COMMIT
 # the bundle ships a stale version even though the daemon inside is $VERSION
 # (mismatched installer, and a red-line collision if it reuses a published
 # version). Cargo.toml's package version is kept aligned too. Idempotent; the
-# edits are real (committed with the release), not reverted like the edge-CA.
-TAURI_CONF="apps/client-desktop/src-tauri/tauri.conf.json"
-CARGO_TOML="apps/client-desktop/src-tauri/Cargo.toml"
+# edits are confined to the private build tree.
+TAURI_CONF="$BUILD_ROOT/apps/client-desktop/src-tauri/tauri.conf.json"
+CARGO_TOML="$BUILD_ROOT/apps/client-desktop/src-tauri/Cargo.toml"
 if [[ "$VERSION" != "dev" ]]; then
   # tauri.conf.json has exactly one "version" key (top-level).
   sed -i.bak -E 's/("version"[[:space:]]*:[[:space:]]*")[^"]*(")/\1'"$VERSION"'\2/' "$TAURI_CONF" && rm -f "$TAURI_CONF.bak"
@@ -113,7 +128,7 @@ BFF_CONSOLE="${BFF_CONSOLE:-https://api.calabi.net}"
 CONSOLE_WEB="${CONSOLE_WEB:-https://console.calabi.net}"
 # Empty on purpose, like the release: no baked edge, discovered via bff-console.
 EDGE_DEFAULT="${EDGE_DEFAULT:-}"
-EMBED_CA="apps/client/internal/transport/certs/edge-ca.pem"
+EMBED_CA="$BUILD_ROOT/apps/client/internal/transport/certs/edge-ca.pem"
 RELEASE=0
 if [[ -n "${EDGE_CA:-}" ]]; then
   [[ -f "$EDGE_CA" ]] || { echo "EDGE_CA not found: $EDGE_CA" >&2; exit 1; }
@@ -126,9 +141,6 @@ if [[ -n "${EDGE_CA:-}" ]]; then
   fi
   echo "    RELEASE daemon: core=$CORE_VERSION desktop=$VERSION bff=$BFF_CONSOLE console=$CONSOLE_WEB edge-CA=$EDGE_CA"
   echo "    baking default edge: ${EDGE_DEFAULT:-<none — discovered via bff-console>}"
-  ca_backup="$(mktemp)"
-  cp -p "$EMBED_CA" "$ca_backup"
-  trap 'cp -p "$ca_backup" "$EMBED_CA"; rm -f "$ca_backup"' EXIT
   cp -f "$EDGE_CA" "$EMBED_CA"
   RELEASE=1
 else
@@ -149,7 +161,7 @@ build_daemon() {
   # shim/function and dies with "env: go: No such file or directory". Env vars
   # are exported inside the subshell so they don't leak to the rest of the run.
   (
-    cd apps/client
+    cd "$BUILD_ROOT/apps/client"
     export CGO_ENABLED=0
     if [[ -n "$goarch" ]]; then
       export GOOS=darwin GOARCH="$goarch"
@@ -157,9 +169,9 @@ build_daemon() {
     if [[ $RELEASE -eq 1 ]]; then
       go build -trimpath -buildvcs=false \
         -ldflags="-s -w -X main.version=$CORE_VERSION -X main.desktopProductVersion=$VERSION -X main.defaultBFFConsole=$BFF_CONSOLE -X main.defaultConsoleWeb=$CONSOLE_WEB -X main.defaultServer=$EDGE_DEFAULT" \
-        -o "../../$out" ./cmd/calabi
+        -o "$ROOT/$out" ./cmd/calabi
     else
-      go build -o "../../$out" ./cmd/calabi
+      go build -buildvcs=false -o "$ROOT/$out" ./cmd/calabi
     fi
   )
 }
@@ -210,16 +222,16 @@ echo "    copied to $TAURI_BIN_DIR/calabi (tauri sibling fallback)"
 # daemon out of the bundle. The staged copy is still what a DEBUG build resolves
 # to as a sibling binary. Nothing here reaches the shipped .pkg: the daemon in
 # the package is the one pkgbuild installs at /Library/Application Support.
-EMBED_DIR="apps/client-desktop/src-tauri/binaries"
+EMBED_DIR="$BUILD_ROOT/apps/client-desktop/src-tauri/binaries"
 mkdir -p "$EMBED_DIR"
 cp -f bin/calabi "$EMBED_DIR/calabi"
 echo "    staged to $EMBED_DIR/calabi (baked into the desktop binary)"
 
 # Tauri-build refuses to compile without icons. Auto-generate the
 # placeholder set the first time.
-if [[ ! -f apps/client-desktop/src-tauri/icons/icon.ico ]]; then
+if [[ ! -f "$BUILD_ROOT/apps/client-desktop/src-tauri/icons/icon.ico" ]]; then
     echo "==> Icons missing — running gen-desktop-icons.sh"
-    "$(dirname "${BASH_SOURCE[0]}")/gen-desktop-icons.sh"
+    bash "$BUILD_ROOT/scripts/gen-desktop-icons.sh"
 fi
 
 echo "==> 3/4 cargo tauri build"
@@ -230,15 +242,29 @@ if [[ "$(uname -s)" == Darwin && -n "${EDGE_CA:-}" ]]; then
   target="${target:-${CARGO_BUILD_TARGET:-}}"
   args=(--bundles app --features rdp-native-macos)
   if [[ -n "$target" ]]; then args+=(--target "$target"); fi
-  tauri="$ROOT/apps/client-desktop/src-tauri"
+  tauri="$BUILD_ROOT/apps/client-desktop/src-tauri"
   target_root="${CARGO_TARGET_DIR:-$tauri/target}"
   [[ "$target_root" == /* ]] || { echo "Use an absolute CARGO_TARGET_DIR." >&2; exit 1; }
   bundle="$target_root/${target:+$target/}release/bundle/macos"
-  (cd "$tauri" && cargo tauri build "${args[@]}")
+  # Skip Tauri's intermediate notarization here: bundle-macos-rdp.sh mutates
+  # and re-signs Calabi.app right after, and the final .pkg is notarized once
+  # by scripts/package-macos-pkg.sh --notarize. Keep APPLE_SIGNING_IDENTITY so
+  # Tauri still signs the initial .app binary with Hardened Runtime.
+  (
+    cd "$tauri"
+    unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH
+    cargo tauri build "${args[@]}"
+  )
   bash "$ROOT/scripts/bundle-macos-rdp.sh" "$bundle/Calabi.app" "$target"
   echo "==> 4/4 app ready for package-macos-pkg.sh: $bundle/Calabi.app"
 else
-  (cd apps/client-desktop/src-tauri && cargo tauri build $TARGET_ARG)
+  (
+    cd "$BUILD_ROOT/apps/client-desktop/src-tauri"
+    if [[ "$(uname -s)" == Darwin ]]; then
+      unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH
+    fi
+    cargo tauri build $TARGET_ARG
+  )
   echo "==> 4/4 bundle output"
-  ls -lh "apps/client-desktop/src-tauri/target/release/bundle/" 2>/dev/null || true
+  ls -lh "$CARGO_TARGET_DIR/release/bundle/" 2>/dev/null || true
 fi

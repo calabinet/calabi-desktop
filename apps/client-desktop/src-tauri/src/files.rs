@@ -50,14 +50,14 @@ const FILE_AGENT_TIMEOUT: &str = "Local file agent response timed out; retry the
 const RDP_FOCUS_TIMEOUT: &str = "Remote window is not responding; try again shortly";
 
 fn file_control_operation(operation: &str) -> bool {
-    matches!(operation, "snapshot" | "rdp_target" | "rdp_history" | "rdp_record" | "rdp_preview" | "ssh_target" | "ssh_history" | "ssh_record" | "ssh_preview")
+    matches!(operation, "snapshot" | "rdp_target" | "rdp_switch" | "rdp_history" | "rdp_record" | "rdp_preview" | "ssh_target" | "ssh_history" | "ssh_record" | "ssh_preview" | "mac_history" | "mac_record" | "mac_preview")
 }
 
-fn encode_file_action(action: &Value) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_file_action(action: &Value) -> Result<Vec<u8>, String> {
     let mut body = serde_json::to_vec(action).map_err(|e| e.to_string())?;
     // Thumbnail pixels need more than the ordinary command budget. Leave room
     // for the newline inside the Go agent's bounded 256 KiB scanner token.
-    let maximum = if matches!(action["action"].as_str(), Some("rdp_preview" | "ssh_preview")) { 256*1024-2 } else { 8192 };
+    let maximum = if matches!(action["action"].as_str(), Some("rdp_preview" | "ssh_preview" | "mac_preview" | "mac_paste")) { 256*1024-2 } else { 8192 };
     if body.len() > maximum { return Err("File action too large".into()); }
     body.push(b'\n');
     Ok(body)
@@ -193,6 +193,8 @@ impl FileAgent {
             Some(std::time::Duration::from_secs(15))
         } else if operation == "mesh_copy_rpc" {
             Some(std::time::Duration::from_secs(45))
+        } else if operation == "mac_paste" {
+            Some(std::time::Duration::from_secs(10))
         } else { None }; // Native pick/save dialogs must remain user-controlled.
         exchange_file_rpc(guard, &body, deadline).await
     }
@@ -422,6 +424,30 @@ fn show_receipt_window(app: &tauri::AppHandle) {
     });
 }
 
+/// Brings the session for this computer to the front, if one is open. One at a time.
+fn show_win_native(app: &tauri::AppHandle, peer: &str) -> Result<bool, String> {
+    let Some((id, open_peer)) = crate::remote_workspace::open_win_native(app) else { return Ok(false) };
+    if open_peer != peer { return Err("Close the current Windows remote session first".into()); }
+    if let Some(workspace) = app.get_webview_window(crate::remote_workspace::LABEL) {
+        if workspace.is_visible().unwrap_or(false) {
+            let _ = workspace.unminimize();
+            let _ = crate::remote_workspace::select(&workspace, &id);
+            let _ = workspace.set_focus();
+        }
+    }
+    Ok(true)
+}
+
+async fn open_win_native(app: &tauri::AppHandle, url: reqwest::Url, peer: &str, name: &str) -> Result<(), String> {
+    static OPEN_WIN: Mutex<()> = Mutex::const_new(());
+    let _opening = OPEN_WIN.lock().await;
+    if show_win_native(app, peer)? { return Ok(()); }
+    static NEXT_WIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!("win-{}-{}", NEXT_WIN.fetch_add(1, Ordering::Relaxed), assist_peer_label(peer));
+    crate::remote_workspace::add_win_native(app, url, &id, name, peer).await?;
+    Ok(())
+}
+
 fn assist_peer_label(peer: &str) -> String {
     peer.bytes().map(|b| format!("{b:02x}")).collect()
 }
@@ -455,6 +481,22 @@ fn verified_rdp_pin<'a>(state: &'a Value, scope: &str, host: &str, local: &str, 
     }
     let pin = state["pin"].as_str()?;
     (pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()) && pin.eq_ignore_ascii_case(observed)).then_some(pin)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn decorate_snapshot_capabilities(result: &mut Value, rdp_supported: bool, ssh_supported: bool) {
+    let Some(fields) = result.as_object_mut() else { return; };
+    if !fields.contains_key("available") || fields.contains_key("error") { return; }
+    if !rdp_supported {
+        fields.remove("rdp_targets");
+    }
+    fields.insert("rdp_supported".into(), json!(rdp_supported));
+    fields.insert("ssh_supported".into(), json!(ssh_supported));
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn decorate_snapshot(result: &mut Value) {
+    decorate_snapshot_capabilities(result, rdp_helper().is_ok_and(|p| p.is_file()), crate::ssh::supported());
 }
 
 #[tauri::command]
@@ -520,6 +562,16 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
     if matches!(action["action"].as_str(), Some("ssh_target" | "ssh_record" | "ssh_preview")) {
         return Err("SSH targets and records require a native session".into());
     }
+    // Like ssh_history: the page wants the list itself, not the daemon's {records, profile}.
+    #[cfg(any(windows, target_os = "macos"))]
+    if action["action"] == "mac_history" {
+        let mut reply = agent.call(json!({"action":"mac_history"})).await?;
+        let records = reply["records"].as_array_mut().ok_or("macHistoryFailed")?;
+        return Ok(json!(std::mem::take(records)));
+    }
+    if matches!(action["action"].as_str(), Some("mac_record" | "mac_preview")) {
+        return Err("Mac login records require a native session".into());
+    }
     if action["action"] == "rdp_record" || action["action"] == "rdp_preview" { return Err("Remote login records require a native session".into()); }
     #[cfg(any(windows, target_os = "macos"))]
     if action["action"] == "rdp_open" {
@@ -545,6 +597,15 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
             windows.remove(&window_key);
         }
         let name: String = action["name"].as_str().unwrap_or("").chars().take(120).collect();
+        // The computer also takes the high frame rate session: the same window offers both.
+        let native = action["native"].as_str().filter(|p| p.parse::<std::net::IpAddr>().is_ok()).map(str::to_owned);
+        #[cfg(any(windows, target_os = "macos"))]
+        if let Some(address) = native.as_deref() {
+            if crate::remote_workspace::open_win_native(window.app_handle()).is_some_and(|(_, open)| open == address) {
+                show_win_native(window.app_handle(), address)?;
+                return Ok(json!({}));
+            }
+        }
         let history = agent.call(json!({"action":"rdp_history","rdp_profile":profile})).await.unwrap_or(Value::Null);
         let previous = history.as_array().into_iter().flatten().find(|item| item["peer"] == key);
         let previous_account = previous.and_then(|item| item["account"].as_str()).unwrap_or("");
@@ -563,6 +624,11 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
         let copy_binding = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
         if let Some(path) = &agent.native_locale_path { command.env("CALABI_UI_LOCALE_FILE", path); }
         command.env("CALABI_UI_LOCALE", tray_locale::code(window.app_handle()));
+        command.env_remove("CALABI_LOGIN_NATIVE").env_remove("CALABI_LOGIN_MODE");
+        if native.is_some() {
+            command.env("CALABI_LOGIN_NATIVE", "1").env("CALABI_LOGIN_MODE",
+                if crate::mac_login::prefers_native(window.app_handle(), key) { "native" } else { "rdp" });
+        }
         #[cfg(windows)]
         command.env("OPENSSL_MODULES", helper.with_file_name("ossl-modules"))
             .env("CALABI_RDP_PARENT_PID", std::process::id().to_string());
@@ -585,6 +651,7 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
             .env("CALABI_RDP_ACCOUNT_HINT",previous_account)
             .env("CALABI_RDP_PORT",previous_port.to_string())
             .env("CALABI_RDP_REPORT_PORT", "1")
+            .env("CALABI_RDP_CHECK_SWITCH", "1")
             .env_remove("CALABI_P0_SHA256")
             .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped())
             .kill_on_drop(true)
@@ -721,14 +788,26 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
                     login_display = crate::remote_workspace::LoginDisplay::parse(value);
                     continue;
                 }
+                if let Some(raw_port) = line.strip_prefix("rdp-check-switch ") {
+                    // Only a user-initiated Office login performs a live peer query.
+                    let port = raw_port.parse::<u16>().unwrap_or(0);
+                    let disabled = !workspace_connected && port != 0 && agent.call(json!({
+                        "action":"rdp_switch", "peer":key, "rdp_profile":profile, "rdp_port":port
+                    })).await.is_ok_and(|target| target["scope"] == scope && target["profile"] == profile
+                        && target["host"] == host && target["local"] == local
+                        && target["disabled"].as_bool() == Some(true));
+                    let reply = if disabled { "rdp-disabled\n" } else { "rdp-continue\n" };
+                    if input.write_all(reply.as_bytes()).await.is_err() { break; }
+                    continue;
+                }
                 if line == "rdp-workspace-connected" && pin_verified && !workspace_connected {
                     if focus_requests.is_closed() { break; }
                     match crate::remote_workspace::add(window.app_handle(), workspace_url.clone(), &session_id, &name, Some(bridge.clone()), login_display.take()).await {
                         Ok(remote) => {
                             workspace_connected = true;
-                            let _ = remote.show();
-                            let _ = remote.unminimize();
-                            let _ = remote.set_focus();
+                            let was_visible = remote.is_visible().unwrap_or(false);
+                            let enter_fullscreen = !was_visible && !remote.is_fullscreen().unwrap_or(false);
+                            let _ = crate::remote_workspace::show_and_activate(&remote, enter_fullscreen);
                             crate::remote_workspace::sync_viewport(&remote);
                             let app_handle = window.app_handle().clone();
                             tauri::async_runtime::spawn(async move {
@@ -753,6 +832,40 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
                     }
                     continue;
                 }
+                if line.starts_with("ssh-connect ") {
+                    if let Some(address) = native.as_deref() {
+                        if crate::remote_workspace::open_win_native(window.app_handle()).is_some_and(|(_, open)| open != address) {
+                            // One at a time. The window says so and stays, for the other way in or a retry.
+                            if input.write_all(b"busy\n").await.is_err() { break; }
+                            continue;
+                        }
+                        // The high frame rate way was chosen: from here the window belongs to
+                        // that session, and this task has nothing left to run.
+                        crate::mac_login::remember_mode(window.app_handle(), &key, true);
+                        retire_rdp_focus(&mut focus_requests);
+                        bridge.stop();
+                        {
+                            let mut windows = agent.rdp_windows.lock().await;
+                            if windows.get(&window_key).zip(focus_key.upgrade())
+                                .is_some_and(|(current, original)| current.same_channel(&original)) {
+                                windows.remove(&window_key);
+                            }
+                        }
+                        let signed_in = crate::mac_login::adopt(address, child, input, lines.into_inner(),
+                            (line.clone(), login_display.take())).await;
+                        if let Err(error) = open_win_native(window.app_handle(), workspace_url.clone(), address, &name).await {
+                            agent.record_error("win_native", &error);
+                            crate::mac_login::close().await;
+                            return;
+                        }
+                        // Listed with the other remote logins, and the account filled in next time.
+                        if let Ok(account) = signed_in.await {
+                            let _ = agent.call(json!({"action":"rdp_record","peer":key,"rdp_profile":profile,
+                                "rdp_account":account,"rdp_name":name,"rdp_port":previous_port})).await;
+                        }
+                        return;
+                    }
+                }
                 let login = line.strip_prefix("rdp-login-ok ").map(|encoded| (0,encoded)).or_else(|| {
                     let (port, encoded) = line.strip_prefix("rdp-login-port ")?.split_once(' ')?;
                     let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
@@ -765,6 +878,7 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
                             .map(|i| u8::from_str_radix(&encoded[i..i+2],16).unwrap_or_default()).collect();
                         if let Ok(account)=String::from_utf8(bytes) {
                             login_recorded=true;
+                            if native.is_some() { crate::mac_login::remember_mode(window.app_handle(), &key, false); }
                             let _=agent.call(json!({"action":"rdp_record","peer":key,"rdp_profile":profile,
                                 "rdp_account":account,"rdp_name":name,"rdp_port":port})).await;
                         }
@@ -897,6 +1011,40 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
             .build().map_err(|e| e.to_string())?;
         return Ok(json!({}));
     }
+    if action["action"] == "mac_open" {
+        // Remote login to one of the user's own Macs: a session in the
+        // remote workspace (the same window the Windows and SSH sessions use). The session's page opens the
+        // WebSocket to the daemon itself and drives the sign-in dialog; the window is shown once the login
+        // has worked.
+        static OPEN_MAC: Mutex<()> = Mutex::const_new(());
+        let _opening = OPEN_MAC.lock().await;
+        let peer = action["peer"].as_str().filter(|p| p.parse::<std::net::IpAddr>().is_ok()).ok_or("Missing Mac address")?;
+        let name: String = action["name"].as_str().unwrap_or(peer).chars().filter(|c| !c.is_control()).take(120).collect();
+        let app = window.app_handle();
+        if let Some((id, open_peer)) = crate::remote_workspace::open_mac(app) {
+            // One Mac session at a time (the daemon's relay takes one).
+            if open_peer != peer { return Err("Close the current Mac session first".into()); }
+            if let Some(workspace) = app.get_webview_window(crate::remote_workspace::LABEL) {
+                if workspace.is_visible().unwrap_or(false) {
+                    let _ = workspace.unminimize();
+                    let _ = crate::remote_workspace::select(&workspace, &id);
+                    let _ = workspace.set_focus();
+                }
+            }
+            return Ok(json!({}));
+        }
+        static NEXT_MAC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = format!("mac-{}-{}", NEXT_MAC.fetch_add(1, Ordering::Relaxed), assist_peer_label(peer));
+        crate::remote_workspace::add_mac(app, crate::remote_workspace::url(expected), &id, &name, peer).await?;
+        return Ok(json!({}));
+    }
+    if action["action"] == "win_native_open" {
+        // Native remote control to one of the user's own Windows PCs.
+        let peer = action["peer"].as_str().filter(|p| p.parse::<std::net::IpAddr>().is_ok()).ok_or("Missing Windows address")?;
+        let name: String = action["name"].as_str().unwrap_or(peer).chars().filter(|c| !c.is_control()).take(120).collect();
+        open_win_native(window.app_handle(), crate::remote_workspace::url(expected), peer, &name).await?;
+        return Ok(json!({}));
+    }
     if action["action"] == "assist" { return Err("Open the assistance window first".into()); }
     if action["action"] == "supported" { return Ok(json!({"supported":true})); }
     if action["action"] == "diagnostics" {
@@ -921,18 +1069,10 @@ pub async fn files_action(window: WebviewWindow, supervisor: State<'_, Option<Ar
         let hwnd = window.hwnd().map_err(|e| e.to_string())?;
         action["owner"] = json!(hwnd.0 as usize as u64);
     }
+    let mut result = agent.call(action).await?;
     #[cfg(any(windows, target_os = "macos"))]
-    if action["action"] == "snapshot" {
-        let mut result = agent.call(action).await?;
-        let rdp_supported=rdp_helper().is_ok_and(|p| p.is_file());
-        if !rdp_supported {
-            if let Some(fields) = result.as_object_mut() { fields.remove("rdp_targets"); }
-        }
-        if let Some(fields) = result.as_object_mut() { fields.insert("rdp_supported".into(),json!(rdp_supported)); }
-        if let Some(fields) = result.as_object_mut() { fields.insert("ssh_supported".into(), json!(crate::ssh::supported())); }
-        return Ok(result);
-    }
-    agent.call(action).await
+    decorate_snapshot(&mut result);
+    Ok(result)
 }
 
 pub fn install(app: &tauri::App) {
@@ -1116,5 +1256,31 @@ mod diagnostic_tests {
         assert_eq!(file_call_error(&transport), Some("File agent stopped"));
         assert_eq!(file_call_error(&Ok(json!({"available":true}))), None);
         assert_eq!(file_call_error(&Ok(json!({"error":""}))), None);
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn snapshot_decoration_applies_to_mutation_snapshots_and_skips_non_snapshots() {
+        let mut snapshot = json!({"available":true,"rdp_targets":["peer-1"],"jobs":[],"sources":[]});
+        super::decorate_snapshot_capabilities(&mut snapshot, true, true);
+        assert_eq!(snapshot["rdp_supported"], json!(true));
+        assert_eq!(snapshot["ssh_supported"], json!(true));
+        assert_eq!(snapshot["rdp_targets"], json!(["peer-1"]));
+
+        let mut without_rdp = json!({"available":true,"rdp_targets":["peer-1"]});
+        super::decorate_snapshot_capabilities(&mut without_rdp, false, true);
+        assert_eq!(without_rdp["rdp_supported"], json!(false));
+        assert_eq!(without_rdp["ssh_supported"], json!(true));
+        assert!(without_rdp.get("rdp_targets").is_none());
+
+        let mut err_reply = json!({"available":true,"error":"boom"});
+        super::decorate_snapshot_capabilities(&mut err_reply, true, true);
+        assert!(err_reply.get("rdp_supported").is_none());
+        assert!(err_reply.get("ssh_supported").is_none());
+
+        let mut ok_reply = json!({"ok":true});
+        super::decorate_snapshot_capabilities(&mut ok_reply, true, true);
+        assert!(ok_reply.get("rdp_supported").is_none());
+        assert!(ok_reply.get("ssh_supported").is_none());
     }
 }
