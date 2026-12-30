@@ -21,4 +21,7 @@ jobs:
       - run: python scripts/products/product.py prepare desktop --destination ../build-source
       - run: pwsh -NoProfile -File ../build-source/scripts/dev/build.ps1 go -C ../build-source build -o apps/client-desktop/src-tauri/binaries/calabi.exe ./apps/client/cmd/calabi
       - uses: dtolnay/rust-toolchain@stable
+      # The shell's build script checks that every bundled program is present.
+      - run: pwsh -NoProfile -File ../build-source/scripts/dev/build.ps1 cargo build --manifest-path ../build-source/tools/win-remote-agent/Cargo.toml
+      - run: Copy-Item ../build-source/apps/client-desktop/src-tauri/target/debug/calabi-win-remote-host.exe ../build-source/apps/client-desktop/src-tauri/binaries/
       - run: pwsh -NoProfile -File ../build-source/scripts/dev/build.ps1 cargo check --manifest-path ../build-source/apps/client-desktop/src-tauri/Cargo.toml
